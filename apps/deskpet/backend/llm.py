@@ -260,6 +260,7 @@ class LlmGateway:
     async def invoke(self, *, schema: Type[BaseModel],
                      messages: Sequence[dict], route: str, capability: str,
                      prefer_manual: bool = False,
+                     disable_thinking: bool = False,
                      session_id: Optional[str] = None) -> Outcome:
         """结构化调用 + Pydantic 校验重试（≤2）+ 降级链 + 成本闸 + 配额。
 
@@ -294,6 +295,7 @@ class LlmGateway:
 
         want = MANUAL_ID if prefer_manual else PRIMARY_ID
         last_reason = ""
+        bypass_cache = False
         for _attempt in range(MAX_ATTEMPTS):
             try:
                 model = self._ensure_model(want)
@@ -306,15 +308,23 @@ class LlmGateway:
                 self._session_calls[session_id] = \
                     self._session_calls.get(session_id, 0) + 1
             try:
-                raw = await _structured_call(model, schema, messages).ainvoke(messages)
+                if disable_thinking:
+                    overrides: dict[str, Any] = {
+                        "extra_body": {**(model.extra_body or {}), "thinking": {"type": "disabled"}},
+                    }
+                    if bypass_cache:
+                        overrides["cache"] = False
+                    model = model.model_copy(update=overrides)
+                request = _structured_call(model, schema, messages)
+                raw = await request.ainvoke(messages)
             except Exception as exc:   # 通信类错误：不重试同档，直接走降级链
                 _, human = classify_error(exc)
-                last_reason = human
+                last_reason = f"模型输出达到上限，重试失败：{human}" if bypass_cache else human
                 break
 
             # 校验失败的调用同样烧了 token：先如实记账再谈重试
-            usage = getattr(raw.get("raw"), "usage_metadata", None) \
-                if isinstance(raw, dict) else None
+            message = raw.get("raw") if isinstance(raw, dict) else None
+            usage = getattr(message, "usage_metadata", None)
             call_cost, _note = cost.record_usage(
                 route, want, usage, self._pricing.get(want))
             if (call_cost is not None and per_call is not None
@@ -322,6 +332,12 @@ class LlmGateway:
                 return Outcome(None, True,
                                f"单次成本 {call_cost:.4f} 元超上限"
                                f" {per_call} 元，自动降级")
+
+            metadata = getattr(message, "response_metadata", None) or {}
+            if disable_thinking and metadata.get("finish_reason") == "length":
+                last_reason = "模型输出达到上限，已重试"
+                bypass_cache = True
+                continue
 
             parsed = raw.get("parsed") if isinstance(raw, dict) else None
             perr = raw.get("parsing_error") if isinstance(raw, dict) else None
@@ -332,8 +348,8 @@ class LlmGateway:
                     perr = None
             if parsed is not None and perr is None:
                 return Outcome(parsed, False, "", model_id=want)
-            last_reason = (f"模型输出校验失败"
-                          f"（{type(perr).__name__ if perr else 'schema不符'}），已重试")
+            failure = f"模型输出校验失败（{type(perr).__name__ if perr else 'schema不符'}）"
+            last_reason = f"模型输出达到上限，重试后{failure}" if bypass_cache else f"{failure}，已重试"
         # 校验重试用尽 / 通信失败 → 降级链第二级：ollama-local 离线兜底
         fallback_outcome = await self._try_local_fallback(
             schema, messages, route, capability, session_id)

@@ -12,7 +12,7 @@
       "kind": "chat",
       "supports_tools": true,
       "max_input_tokens": 131072,
-      "max_output_tokens": 8192,
+      "max_output_tokens": 16384,
       "pricing": {"input_per_mtok": 1.0, "output_per_mtok": 4.0},
       "description": "官方模型名 deepseek-flash；价格按空闲时段、缓存未命中计（高峰翻倍，缓存命中 0.02/百万输入）；max_input_tokens 是「压缩预算口径」，约 11 万 token 触发凝练，不是官方 1M 窗口，长会话场景勿调大；id 保留旧名以免业务代码改动"
     },

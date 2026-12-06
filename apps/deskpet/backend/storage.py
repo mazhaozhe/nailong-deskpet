@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS todos (
     user_id     TEXT NOT NULL REFERENCES users(user_id),
     title       TEXT NOT NULL,
     deadline    TEXT,
+    time_hint   TEXT,
     gap         TEXT DEFAULT '',
     status      TEXT NOT NULL DEFAULT 'pending',
     source      TEXT NOT NULL DEFAULT 'manual',
@@ -101,21 +102,26 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _has_todo_time_hint(conn: sqlite3.Connection) -> bool:
+    return any(column[1] == "time_hint" for column in conn.execute("PRAGMA table_info(todos)"))
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
-    if intimacy.schema_is_current(conn):
+    if intimacy.schema_is_current(conn) and _has_todo_time_hint(conn):
         return
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        if intimacy.schema_is_current(conn):
-            return
-        legacy = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
-        ).fetchone()
-        if legacy:
-            intimacy.backup_legacy_db(conn)
-        for statement in SCHEMA_SQL.strip().rstrip(";").split(";"):
-            conn.execute(statement)
-        intimacy.migrate(conn, clock.real_now())
+        if not intimacy.schema_is_current(conn):
+            legacy = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+            ).fetchone()
+            if legacy:
+                intimacy.backup_legacy_db(conn)
+            for statement in SCHEMA_SQL.strip().rstrip(";").split(";"):
+                conn.execute(statement)
+            intimacy.migrate(conn, clock.real_now())
+        if not _has_todo_time_hint(conn):
+            conn.execute("ALTER TABLE todos ADD COLUMN time_hint TEXT")
 
 
 # ===========================================================================
@@ -172,7 +178,7 @@ def create_todo(conn: sqlite3.Connection, user_id: str, *,
 
 
 def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
-                        items: list[tuple[str, datetime | None]],
+                        items: list[tuple[str, datetime | None, str | None]],
                         confirmation_id: str | None) -> list[TodoItem]:
     if not items and confirmation_id is None:
         return []
@@ -196,8 +202,8 @@ def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
                 return existing
 
         created = [
-            _insert_todo(conn, user_id, title=title, deadline=deadline, gap=title, source="notice")
-            for title, deadline in items
+            _insert_todo(conn, user_id, title=title, deadline=deadline, gap=title, source="notice", time_hint=time_hint)
+            for title, deadline, time_hint in items
         ]
         if confirmation_id is not None:
             conn.execute(
@@ -207,19 +213,20 @@ def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
 
 
 def _insert_todo(conn: sqlite3.Connection, user_id: str, *,
-                 title: str, deadline: datetime | None, gap: str, source: str) -> TodoItem:
+                 title: str, deadline: datetime | None, gap: str, source: str,
+                 time_hint: str | None = None) -> TodoItem:
     tid = str(uuid.uuid4())
     now = clock.real_now()
     item = TodoItem(
         id=tid, user_id=user_id, title=title,
-        deadline=deadline, gap=gap,
+        deadline=deadline, time_hint=time_hint, gap=gap,
         status=TodoStatus.PENDING, source=source,
         created_at=now, updated_at=now)
     conn.execute(
-        "INSERT INTO todos(id,user_id,title,deadline,gap,status,source,"
-        "created_at,updated_at,done_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO todos(id,user_id,title,deadline,time_hint,gap,status,source,"
+        "created_at,updated_at,done_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (item.id, item.user_id, item.title,
-         clock.to_iso(deadline) if deadline else None, item.gap,
+         clock.to_iso(deadline) if deadline else None, item.time_hint, item.gap,
          item.status.value, item.source,
          clock.to_iso(item.created_at), clock.to_iso(item.updated_at), None))
     # 返回重读后的行：deadline 已走 to_iso 补时区，响应与库里口径一致
@@ -301,6 +308,7 @@ def _row_to_todo(row: sqlite3.Row) -> TodoItem:
     return TodoItem(
         id=row["id"], user_id=row["user_id"], title=row["title"],
         deadline=intimacy.aware(row["deadline"]) if row["deadline"] else None,
+        time_hint=row["time_hint"],
         gap=row["gap"] or "",
         status=TodoStatus(row["status"]),
         source=row["source"],

@@ -13,6 +13,51 @@
     const p = (n) => String(n).padStart(2, '0');
     return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}`;
   };
+
+  const todoTiming = (todo) => {
+    if (todo.deadline) return `截止 · ${new Date(todo.deadline).toLocaleString('zh-CN')}`;
+    if (todo.time_hint) return `时间安排 · ${todo.time_hint}`;
+    if (todo.source === 'notice') {
+      // 旧版把提取到的日期写在标题里。仅展示已有文字，不把它当作提醒的截止值。
+      const date = [...todo.title.matchAll(/\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])/g)].at(-1);
+      if (date) {
+        const afterDate = todo.title.slice(date.index + date[0].length);
+        const suffix = afterDate.match(/^[）)]?\s*((?:凌晨|早上|上午|中午|下午|傍晚|晚上)?(?:[零一二两三四五六七八九十\d]{1,3}[点时](?:半|\d{1,2}分)?|\d{1,2}:\d{2})(?:之前|以前|前(?!台))?|之前|以前|前(?!台))/)?.[1];
+        return `时间安排 · ${[date[0], suffix].filter(Boolean).join(' ')}`;
+      }
+    }
+    return '无截止时间';
+  };
+
+  const calendarWords = /\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|(?:本|这|下|上)?(?:周|星期)[一二三四五六日天]|今天|明天|后天/.source;
+  const clockWords = /(?:凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(?:\d{1,2}:\d{2}|[零一二两三四五六七八九十\d]{1,3}[点时](?:半|\d{1,2}分)?)/.source;
+  const timePhrase = `(?:${calendarWords})(?:\\s*[（(]\\d{4}-\\d{2}-\\d{2}[）)])?(?:\\s*${clockWords})?|${clockWords}`;
+  const timing = `(?:在|于|截至|截止到)?\\s*(?:${timePhrase})(?:\\s*(?:之前|以前|前(?!台)))?`;
+  const startsWithTiming = new RegExp(`^${timing}[，,：:\\s]*`);
+  const relativeOrClock = new RegExp(timePhrase);
+
+  const noticeActionTitle = (text, hasTiming) => {
+    const notes = [];
+    let action = text.replace(/[（(]((?:[^（）()]|[（(][^（）()]*[）)])*)[）)]/g, (_, note) => {
+      const detail = (hasTiming ? note.replace(startsWithTiming, '') : note).replace(/[（）()]/g, '').trim();
+      if (detail) notes.push(detail);
+      return '';
+    });
+    if (hasTiming) {
+      action = action.replace(startsWithTiming, '').replace(new RegExp(`([，,并])${timing}`, 'g'), '$1');
+      const handoff = action.match(/[，,]供[^，,。；]+(?:取走|领取)$/);
+      if (handoff && relativeOrClock.test(handoff[0])) action = action.slice(0, handoff.index);
+    }
+    action = action.trim().replace(/^[，,]+|[，,]+$/g, '');
+    const needed = [...new Set(notes)].filter((note) => {
+      if (action.includes(note)) return false;
+      const placement = note.match(/^(留在|放在|送到)(.+)$/);
+      if (!placement) return true;
+      const [, verb, place] = placement;
+      return !action.split(/[，,。；]/).some((part) => part.includes(verb) && part.endsWith(place));
+    });
+    return [action, ...needed].filter(Boolean).join('，') || text;
+  };
   // 会话 5：动作调度的常量从 actions.js 取（单一事实源，不在两处各写一份优先级）
   const { ActionDirector, PRIORITY } = window;
   const intents = window.DeskpetIntents || { detectOpenIntent: () => null, detectTaskIntent: () => null };
@@ -178,7 +223,6 @@
           const count = $('#bubbleCount');
           if (count) count.textContent = '待办暂时没读到';
         }),
-        this.loadNotices().catch(() => this.toast('样例通知暂时不可用')),
         this.loadKeyStatus().catch(() => {}),
         this.loadModelSwitch().catch(() => {}),
         this.syncAgentMode().catch(() => {})
@@ -260,17 +304,7 @@
         $('#noticeText').value = '';
         this.setNoticeFile(null);
       });
-      $('#chooseNoticeFile').addEventListener('click', () => $('#noticeFile').click());
-      $('#noticeFile').addEventListener('change', (event) => {
-        const file = event.target.files[0];
-        if (file && !/\.(pdf|docx|txt)$/i.test(file.name)) {
-          this.setNoticeFile(null);
-          $('#parseStatus').textContent = '请选择 PDF、Word（.docx）或 TXT 文件。';
-          return;
-        }
-        this.setNoticeFile(file || null);
-      });
-      $('#removeNoticeFile').addEventListener('click', () => this.setNoticeFile(null));
+      this.bindNoticeFiles();
       $('#confirmChecklist').addEventListener('click', () => this.confirmChecklist());
       $('#exportDocx').addEventListener('click', () => this.exportDocx());
       $('#addTodo').addEventListener('click', () => this.addTodo());
@@ -960,25 +994,6 @@
         ? '奶龙在睡觉，点击或按回车唤醒' : '奶龙，单击打开清单，按住拖动；也可按回车打开');
     }
 
-    async loadNotices() {
-      const response = await fetch('/static/notices.json');
-      const data = await response.json();
-      const container = $('#noticeSamples');
-      container.replaceChildren();
-      data.notices.forEach((notice) => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.dataset.sample = notice.id;
-        button.textContent = notice.title;
-        button.title = '只填入文本，不写库';
-        button.addEventListener('click', () => {
-          this.setNoticeFile(null);
-          $('#noticeText').value = notice.text;
-        });
-        container.append(button);
-      });
-    }
-
     async loadTodos() {
       const result = await this.api.get('/todos');
       this.todos = result.data || [];
@@ -1020,10 +1035,12 @@
         });
         const body = document.createElement('div');
         const title = document.createElement('strong');
-        title.textContent = todo.title;
+        const timing = todoTiming(todo);
+        const fromNotice = todo.source === 'notice';
+        title.textContent = fromNotice ? noticeActionTitle(todo.title, timing !== '无截止时间') : todo.title;
         const detail = document.createElement('small');
-        const deadline = todo.deadline ? new Date(todo.deadline).toLocaleString('zh-CN') : '无截止时间';
-        detail.textContent = `${deadline}${todo.gap ? ` · 还差 ${todo.gap}` : ''}`;
+        const gap = fromNotice && todo.gap?.trim() === todo.title.trim() ? '' : todo.gap;
+        detail.textContent = `${timing}${gap ? ` · 还差 ${gap}` : ''}`;
         body.append(title, detail);
         // 阶段 9：每条待办一个「问」入口（只读问答，不写库、不改状态）
         const actions = document.createElement('div');
@@ -1141,6 +1158,57 @@
       }
     }
 
+    bindNoticeFiles() {
+      const input = $('#noticeFile');
+      const zone = $('#noticeDropZone');
+      const supported = input.accept.split(',');
+      const select = (files) => {
+        if (this.noticeBusy || !files?.length) return;
+        if (files.length > 1) {
+          $('#parseStatus').textContent = '一次可拆解一个文件，请单独选择或拖入。';
+          return;
+        }
+        const [file] = files;
+        if (!supported.some((extension) => file.name.toLowerCase().endsWith(extension))) {
+          $('#parseStatus').textContent = '请选择 PDF、Word（.docx）、TXT 或 PNG、JPG、JPEG 图片。';
+          return;
+        }
+        this.setNoticeFile(file);
+      };
+
+      $('#chooseNoticeFile').addEventListener('click', () => input.click());
+      input.addEventListener('change', () => {
+        select(input.files);
+        input.value = '';
+      });
+      $('#removeNoticeFile').addEventListener('click', () => this.setNoticeFile(null));
+
+      const hasFiles = (event) => event.dataTransfer?.types.includes('Files');
+      const stopFileNavigation = (event) => {
+        if (hasFiles(event)) event.preventDefault();
+      };
+      document.addEventListener('dragover', stopFileNavigation);
+      document.addEventListener('drop', stopFileNavigation);
+
+      const dragOver = (event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = this.noticeBusy ? 'none' : 'copy';
+        if (!this.noticeBusy) zone.classList.add('drag-over');
+      };
+      zone.addEventListener('dragenter', dragOver);
+      zone.addEventListener('dragover', dragOver);
+      zone.addEventListener('dragleave', (event) => {
+        if (!zone.contains(event.relatedTarget)) zone.classList.remove('drag-over');
+      });
+      zone.addEventListener('drop', (event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        zone.classList.remove('drag-over');
+        select(event.dataTransfer.files);
+      });
+    }
+
     setNoticeFile(file) {
       this.noticeFile = file;
       if (!file) $('#noticeFile').value = '';
@@ -1158,16 +1226,17 @@
     setNoticeBusy(busy) {
       this.noticeBusy = busy;
       $('#parseNotice').disabled = busy || this.agentModeUpdating;
-      $$('#clearNotice, #chooseNoticeFile, #noticeFile, #removeNoticeFile, #noticeSamples button')
+      $$('#clearNotice, #chooseNoticeFile, #noticeFile, #removeNoticeFile')
         .forEach((control) => { control.disabled = busy; });
       $('#noticeText').disabled = busy || Boolean(this.noticeFile);
+      if (busy) $('#noticeDropZone').classList.remove('drag-over');
     }
 
     async parseNotice() {
       if (this.noticeBusy || this.agentModeUpdating) return;
       const file = this.noticeFile;
       const text = $('#noticeText').value.trim();
-      if (!file && !text) { this.toast('先粘贴通知或选择文件'); return; }
+      if (!file && !text) { this.toast('先粘贴通知、拖入文件或选择文件'); return; }
 
       this.showView('notice');
       this.setNoticeBusy(true);
@@ -1187,7 +1256,9 @@
             status.textContent = `${label} · ${phase}${count}${location ? ` · ${location}` : ''}`;
           })
           : await this.api.post('/notice/parse', { notice_text: text, mode, use_v4_pro: false });
-        this.checklist = result.data.items || [];
+        this.checklist = (result.data.items || []).map((item) => ({
+          ...item, text: noticeActionTitle(item.text, Boolean(item.deadline_hint || item.time_hint))
+        }));
         this.deadlineHint = file ? null : (result.data.deadline_hint || null);
         this.renderChecklist();
         this.renderTodoStrip(this.checklist.map((item) => item.text));
@@ -1208,7 +1279,7 @@
           this.setBubble('文档处理失败，请查看通知页。', '', true);
         } else {
           const pieces = text.split(/[。；;\n]/).map((part) => part.trim()).filter(Boolean);
-          this.checklist = pieces.map((piece) => ({ text: piece, category: 'deliverable', matched: false }));
+          this.checklist = pieces.map((piece) => ({ text: noticeActionTitle(piece, false), category: 'deliverable', matched: false }));
           this.renderChecklist();
           this.renderTodoStrip(this.checklist.map((item) => item.text));
           if (this.machine.state === 'notice') this.machine.transition('checklist');
@@ -1247,11 +1318,11 @@
           body.append(source);
         }
         const deadline = toLocalInput(item.deadline_hint);
-        if (deadline || item.needs_review) {
+        if (deadline || item.time_hint || item.needs_review) {
           const details = document.createElement('small');
           details.className = 'check-source';
           details.textContent = [
-            deadline ? `截止 · ${deadline.replace('T', ' ')}` : '',
+            deadline ? `截止 · ${deadline.replace('T', ' ')}` : item.time_hint ? `时间安排 · ${item.time_hint}` : '',
             item.needs_review ? '请核对原文' : ''
           ].filter(Boolean).join(' · ');
           body.append(details);
@@ -1280,7 +1351,8 @@
               text: item.text,
               category: item.category,
               matched: checkbox.checked,
-              deadline_hint: item.deadline_hint ?? null
+              deadline_hint: item.deadline_hint ?? null,
+              time_hint: item.time_hint ?? null
             };
           });
           // 请求超时也可能已落库，重试须带回同一份选择和确认编号。

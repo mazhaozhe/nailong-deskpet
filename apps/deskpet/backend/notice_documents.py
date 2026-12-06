@@ -24,9 +24,11 @@ from lxml.etree import XMLSyntaxError
 from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
-DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".txt"})
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
+DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".txt"}) | _IMAGE_SUFFIXES
+UNSUPPORTED_NOTICE_FILE = "仅支持 PDF、DOCX、TXT、PNG、JPG 和 JPEG 文件。"
 _MAX_IMAGE_SIDE = 2000
-_MAX_WORD_IMAGE_PIXELS = 25_000_000
+_MAX_IMAGE_PIXELS = 25_000_000
 _PDFIUM_LOCK = Lock()  # PDFium calls cannot run concurrently, even on separate files.
 _OCR_LOCK = Lock()  # RapidOCR keeps mutable parameters on the shared engine.
 
@@ -161,6 +163,27 @@ def _table_text(table: Table) -> str:
     return "\n".join(rows)
 
 
+def _recognize_image(source: Image.Image, ocr: _DocumentOcr) -> tuple[tuple[str, ...], str]:
+    if source.width * source.height > _MAX_IMAGE_PIXELS:
+        raise DocumentReadError("图片像素过多，请缩小图片后再试。")
+    with ImageOps.exif_transpose(source) as image:
+        image.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
+        with image.convert("RGBA") as rgba, Image.new("RGB", image.size, "white") as rgb:
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
+            return ocr.recognize(rgb)
+
+
+def _image_pages(file: BinaryIO) -> Iterator[DocumentPage]:
+    try:
+        with Image.open(file, formats=("PNG", "JPEG")) as source:
+            lines, warning = _recognize_image(source, _DocumentOcr())
+    except DocumentReadError:
+        raise
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise DocumentReadError("无法读取图片，请选择完整的 PNG、JPG 或 JPEG 文件。") from exc
+    yield DocumentPage("第 1 张", "", _additional_text("", lines), (warning,) if warning else ())
+
+
 def _word_image_lines(block: Paragraph | Table, ocr: _DocumentOcr, warnings: list[str]) -> Iterator[str]:
     image_ids = dict.fromkeys(blip.get(qn("r:embed")) for blip in block._element.xpath(".//a:blip"))
     for image_id in image_ids:
@@ -169,13 +192,7 @@ def _word_image_lines(block: Paragraph | Table, ocr: _DocumentOcr, warnings: lis
         try:
             part = block.part.related_parts[image_id]
             with Image.open(BytesIO(part.blob)) as source:
-                if source.width * source.height > _MAX_WORD_IMAGE_PIXELS:
-                    raise ValueError("Word image exceeds OCR pixel limit")
-                with ImageOps.exif_transpose(source) as image:
-                    image.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
-                    with image.convert("RGBA") as rgba, Image.new("RGB", image.size, "white") as rgb:
-                        rgb.paste(rgba, mask=rgba.getchannel("A"))
-                        lines, warning = ocr.recognize(rgb)
+                lines, warning = _recognize_image(source, ocr)
         except (KeyError, OSError, ValueError, Image.DecompressionBombError):
             warnings.append("无法读取 Word 内嵌图片，图片文字可能缺失。")
             continue
@@ -245,5 +262,7 @@ def read_document(file: BinaryIO, filename: str) -> Iterator[tuple[int, Iterator
         yield len(blocks), _word_pages(blocks)
     elif suffix == ".txt":
         yield 1, iter((DocumentPage("全文", _plain_text(file)),))
+    elif suffix in _IMAGE_SUFFIXES:
+        yield 1, _image_pages(file)
     else:
-        raise DocumentReadError("仅支持 PDF、DOCX 和 TXT 文件。")
+        raise DocumentReadError(UNSUPPORTED_NOTICE_FILE)

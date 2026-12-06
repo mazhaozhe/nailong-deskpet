@@ -569,6 +569,61 @@ def test_structured_call_falls_back_when_kw_unsupported():
     assert _structured_call(_Strict(), NoticeParseResult, []) == "ok"
 
 
+@pytest.mark.parametrize("second_finish", ["stop", "length", "invalid"])
+def test_document_model_retries_truncated_response_without_cache(env, monkeypatch, second_finish):
+    import asyncio
+
+    import httpx
+    from langchain_core.caches import InMemoryCache
+    from openai import AsyncOpenAI
+
+    from apps.deskpet.backend import llm
+    from apps.deskpet.backend.models import NoticeParseResult
+    from infrastructure.llm.models import ModelSpec, _build_deepseek
+
+    _inject_key(monkeypatch)
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        finish = "length" if len(requests) == 1 else second_finish
+        content = {"stop": '{"items":[]}', "invalid": '{"unrelated":true}'}.get(finish, "")
+        return httpx.Response(200, json={
+            "id": "fake", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
+            "choices": [{"index": 0, "finish_reason": "stop" if finish == "invalid" else finish, "message": {
+                "role": "assistant", "content": content,
+            }}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+        })
+
+    async def no_local_model(*args):
+        return None
+
+    async def call():
+        transport = httpx.MockTransport(respond)
+        async with httpx.AsyncClient(transport=transport) as client:
+            api = AsyncOpenAI(api_key=FAKE_KEY, base_url="https://example.invalid/v1", http_client=client)
+            spec = ModelSpec(id="test", label="Test", provider="deepseek", model="deepseek-flash")
+            model = _build_deepseek(spec, FAKE_KEY).model_copy(update={
+                "root_async_client": api, "async_client": api.chat.completions, "cache": InMemoryCache(),
+            })
+            monkeypatch.setattr(llm.gateway, "_ensure_model", lambda model_id: model)
+            monkeypatch.setattr(llm.gateway, "_try_local_fallback", no_local_model)
+            return await llm.gateway.invoke(
+                schema=NoticeParseResult, messages=[{"role": "user", "content": "返回 JSON。"}],
+                route="notice/document/agent-review", capability="parse_notice", disable_thinking=True,
+            )
+
+    result = asyncio.run(call())
+    assert len(requests) == 2, result.degrade_reason
+    assert all(body["thinking"] == {"type": "disabled"} for body in requests)
+    assert all(body["tools"][0]["function"]["name"] == "NoticeParseResult" for body in requests)
+    if second_finish == "stop":
+        assert result.data is not None and not result.degraded
+    else:
+        assert result.data is None and "模型输出达到上限" in result.degrade_reason
+
+
 def test_recover_structure_from_trailing_brace():
     """参数串尾部多一个 `}`：内容是对的，要救回来而不是重试降级。"""
     from langchain_core.messages import AIMessage

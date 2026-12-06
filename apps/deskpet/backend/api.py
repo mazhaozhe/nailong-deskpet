@@ -219,10 +219,10 @@ async def parse_notice(req: NoticeParseRequest,
 async def parse_notice_document(request: Request, filename: str = Query(min_length=1, max_length=255),
                                 mode: Literal["standard", "agent"] = "standard") -> StreamingResponse:
     from apps.deskpet.backend.notice_document_service import document_events
-    from apps.deskpet.backend.notice_documents import DOCUMENT_SUFFIXES
+    from apps.deskpet.backend.notice_documents import DOCUMENT_SUFFIXES, UNSUPPORTED_NOTICE_FILE
 
     if Path(filename).suffix.lower() not in DOCUMENT_SUFFIXES:
-        raise HTTPException(415, "仅支持 PDF、DOCX 和 TXT 文件。")
+        raise HTTPException(415, UNSUPPORTED_NOTICE_FILE)
 
     file = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode="w+b")
     try:
@@ -251,7 +251,7 @@ async def confirm_checklist(req: ChecklistConfirmRequest, request: Request,
     """
     created = storage.create_notice_todos(
         conn, _uid(request),
-        items=[(item.text, req.deadline_override or item.deadline_hint)
+        items=[(item.text, req.deadline_override or item.deadline_hint, item.time_hint)
                for item in req.items if not item.matched],
         confirmation_id=str(req.confirmation_id) if req.confirmation_id is not None else None,
     )

@@ -45,6 +45,7 @@ class TodoItem(BaseModel):
     title: str = Field(..., description="什么事（一句话标题）")
     deadline: Optional[datetime] = Field(
         None, description="截止时间；无截止的待办可为空（但主线鼓励填）")
+    time_hint: str | None = Field(None, max_length=80, description="日期或行程说明，不作为精确截止时间")
     gap: str = Field("", description="还差什么（逐条交付清单摘要；主线灵魂字段）")
     status: TodoStatus = Field(TodoStatus.PENDING, description="勾选状态")
     source: str = Field(
@@ -71,6 +72,7 @@ class ChecklistItem(BaseModel):
     sources: list[str] = Field(default_factory=list)
     needs_review: bool = False
     deadline_hint: datetime | None = None
+    time_hint: str | None = Field(None, max_length=80)
 
 
 # ===========================================================================

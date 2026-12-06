@@ -5,6 +5,70 @@ from datetime import datetime, timezone
 from apps.deskpet.backend.llm import Outcome
 
 
+def test_agent_extraction_keeps_neighboring_context_at_batch_boundary(monkeypatch):
+    from apps.deskpet.backend import notice_document_agent as agent
+
+    passages = [
+        agent.DocumentCandidate(str(i), content, "other", f"第 {i} 页", content)
+        for i, content in enumerate(["背景" * 1900, "提交登记单。" + "说明" * 1900, "登记单改在周五交。" + "补充" * 1900], 1)
+    ]
+    batches = []
+
+    async def invoke(**kwargs):
+        ids = [entry["id"] for entry in json.loads(kwargs["messages"][-1]["content"])["items"]]
+        batches.append(ids)
+        return Outcome(kwargs["schema"](items=[]), False, "")
+
+    monkeypatch.setattr(agent.gateway, "invoke", invoke)
+    result = asyncio.run(agent.extract_document_tasks(passages, now_iso="2026-12-07T12:00:00+08:00"))
+    assert result.used_agent and result.warnings
+    assert batches == [["1", "2"], ["2", "3"]]
+
+
+def test_agent_preserves_date_without_inventing_a_time(monkeypatch):
+    from apps.deskpet.backend import notice_document_agent as agent
+
+    date = "我今天发消息是 2026 年 12 月 7 日。"
+    photo = "因此我们应该在下周三之前\n买好车票。"
+    evidence = [
+        agent.DocumentCandidate("1", date, "other", "第 1 页", date),
+        agent.DocumentCandidate("2", photo, "other", "第 1 页 · 图片", photo, ocr=True),
+    ]
+
+    async def invoke(**kwargs):
+        return Outcome(kwargs["schema"](items=[{
+            "text": "买好车票", "evidence_ids": ["2"], "deadline": "2026-12-09T23:59:00+08:00",
+            "time_evidence": "下周三之前",
+        }]), False, "")
+
+    monkeypatch.setattr(agent.gateway, "invoke", invoke)
+    result = asyncio.run(agent.extract_document_tasks(evidence, now_iso="2026-12-06T12:00:00+08:00"))
+    [task] = result.items
+    assert task.candidate.text == "买好车票"
+    assert task.time_hint == "2026-12-16 之前"
+    assert task.deadline is None and task.needs_review
+
+
+def test_agent_turns_grounded_afternoon_cutoff_into_a_deadline(monkeypatch):
+    from apps.deskpet.backend import notice_document_agent as agent
+
+    body = "消息日期：2026-12-07。我这周五下午四点会从图书馆前台取走，你把签过字的纸质版先留在前台。"
+    evidence = [agent.DocumentCandidate("1", body, "other", "第 1 页", body)]
+
+    async def invoke(**kwargs):
+        return Outcome(kwargs["schema"](items=[{
+            "text": "把签好的登记单留在前台", "evidence_ids": ["1"],
+            "time_hint": "本周五（2026-12-11）下午四点前留在前台",
+            "time_evidence": "我这周五下午四点会从图书馆前台取走",
+        }]), False, "")
+
+    monkeypatch.setattr(agent.gateway, "invoke", invoke)
+    result = asyncio.run(agent.extract_document_tasks(evidence, now_iso="2026-12-06T12:00:00+08:00"))
+    [task] = result.items
+    assert task.deadline.isoformat() == "2026-12-11T16:00:00+08:00"
+    assert task.time_hint is None
+
+
 def test_local_review_keeps_sources_and_flags_conflicting_deadlines():
     from apps.deskpet.backend.notice_document_agent import DocumentCandidate, merge_document_locally
 

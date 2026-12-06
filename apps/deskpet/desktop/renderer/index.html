@@ -33,13 +33,14 @@
       <div class="panel-content">
         <section id="noticeView" class="view active">
           <div class="section-title">
-            <div><h2>通知拆成清单</h2><p>支持 PDF、Word（.docx）和 TXT。图片文字在本机识别。</p></div>
+            <div><h2>通知拆成清单</h2><p>支持 PDF、Word（.docx）、TXT 和 PNG、JPG、JPEG 图片。图片文字在本机识别。</p></div>
             <label class="agent-toggle" title="开启后使用 Agent 文档模式复核本次通知"><input id="noticeAgentMode" type="checkbox">Agent 模式</label>
           </div>
-          <div id="noticeSamples" class="notice-samples" aria-label="五条样例通知"></div>
-          <textarea id="noticeText" rows="5" placeholder="把课程通知、作业要求贴在这里…"></textarea>
+          <div id="noticeDropZone" class="notice-drop-zone">
+            <textarea id="noticeText" rows="5" aria-label="通知内容" placeholder="粘贴通知，或把文件、图片拖到这里…"></textarea>
+          </div>
           <div class="notice-file">
-            <input id="noticeFile" type="file" accept=".pdf,.docx,.txt" hidden>
+            <input id="noticeFile" type="file" accept=".pdf,.docx,.txt,.png,.jpg,.jpeg" hidden>
             <button id="chooseNoticeFile" type="button" class="secondary">选择文件</button>
             <span id="noticeFileName" aria-live="polite"></span>
             <button id="removeNoticeFile" type="button" class="danger" aria-label="移除通知文件" hidden>移除</button>

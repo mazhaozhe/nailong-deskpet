@@ -2,7 +2,7 @@
 
 ## 当前源码
 
-通知页新增 PDF、DOCX 和 TXT 文件入口，支持本地中英文 OCR。普通模式按模型设置拆解，Agent 模式复核文档并在模型不可用时标明回退。相识天数按北京时间计算，聊天和待办参与亲密度计分。
+通知页支持拖入或选择 PDF、DOCX、TXT、PNG、JPG 和 JPEG。图片文字由本地 OCR 识别。Agent 文档模式结合正文和图片文字提取待办并标注出处，待办分别显示截止时间或日期安排。
 
 在仓库根目录准备好依赖后运行：
 
@@ -10,7 +10,7 @@
 npm run dist --prefix apps/deskpet/desktop
 ```
 
-产物是 `apps/deskpet/desktop/dist/奶龙桌宠 Setup 1.0.0.exe`。构建会检查包内 PDFium、ONNX Runtime 和本地 OCR 模型。源码启动、测试与验收命令见 [README](../README.md)。
+Windows x64 安装包默认生成在 `apps/deskpet/desktop/dist/Nailong-Deskpet-Setup-1.2.0-x64.exe`。构建会检查包内 PDFium、ONNX Runtime 和本地 OCR 模型。源码启动、测试与验收命令见 [README](../README.md)。
 
 ## 已发布的 Windows 安装包
 

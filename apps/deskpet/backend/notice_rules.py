@@ -44,10 +44,12 @@ def _classify_line(line: str) -> str:
     return "other"
 
 
-def extract_deadline_hint(text: str) -> datetime | None:
+def extract_deadline_hint(text: str, *, require_time: bool = False) -> datetime | None:
     """从通知里抽截止时间。简单规则，阶段 3 由模型替代。"""
     now = datetime.now()
     for rx, kind in _DEADLINE_PATTERNS:
+        if require_time and kind != "md_hm":
+            continue
         m = rx.search(text)
         if not m:
             continue
