@@ -14,7 +14,13 @@ Windows x64 安装包默认生成在 `apps/deskpet/desktop/dist/Nailong-Deskpet-
 
 ## 已发布的 Windows 安装包
 
-下载 [v1.1.0 本地 OCR 版 Windows x64 安装包](https://github.com/mazhaozhe/nailong-deskpet/releases/download/v1.1.0/Nailong-Deskpet-Setup-1.0.0-OCR-x64.exe)，双击安装。包内包含 Python、OCR 引擎和识别模型，规则模式可离线使用。此 Release 沿用原安装包，安装器内部版本显示为 `1.0.0`。
+下载 [v1.2.0 Windows x64 安装包](https://github.com/mazhaozhe/nailong-deskpet/releases/download/v1.2.0/Nailong-Deskpet-Setup-1.2.0-x64.exe)，双击安装，可覆盖安装旧版本。更新内容见 [v1.2.0 发布说明](release-notes-v1.2.0.md)。
+
+- 安装包大小为 225,723,454 字节（约 215 MiB），SHA256 为 `a36c5ddbae1cc1c2b56e62ad72e878d0771b9882faf2ae540fb80dc429853970`。
+- 安装包未签名。下载或运行时可能出现 Windows 信誉提示，请先核对下载来源和哈希。
+- 业务数据写在 `%APPDATA%\nailong-deskpet-client\deskpet\`，卸载默认保留。
+
+上一版 [v1.1.0 本地 OCR 版 Windows x64 安装包](https://github.com/mazhaozhe/nailong-deskpet/releases/download/v1.1.0/Nailong-Deskpet-Setup-1.0.0-OCR-x64.exe)，双击安装。包内包含 Python、OCR 引擎和识别模型，规则模式可离线使用。此 Release 沿用原安装包，安装器内部版本显示为 `1.0.0`。
 
 - 安装包大小为 225,718,581 字节（约 215 MiB），SHA256 为 `4dc9e0e24af16dfcf812f5c11aa06e9e4433c6d3138da04b655f04d934da5efc`。
 - 安装包未签名。下载或运行时可能出现 Windows 信誉提示，请先核对下载来源和哈希。
