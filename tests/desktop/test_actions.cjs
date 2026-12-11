@@ -16,6 +16,29 @@ const manifest = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, '../../apps/deskpet/desktop/assets/nailong/manifest.json'), 'utf8')
 );
 
+test('扩展图集不可用时，六档互动仍可使用原图集编排', () => {
+  const code = fs.readFileSync(path.join(RENDERER, 'choreography.js'), 'utf8');
+  const poses = vm.runInNewContext(code + '\nPetMotion.poses');
+  const originals = new Set(manifest.animations.flatMap(anim => anim.frames.map(frame => frame.name)));
+  for (const track of Object.values(poses)) {
+    assert.equal(track[0][0], 0);
+    assert.equal(track.at(-1)[0], 1);
+    track.forEach(([time, frame], index) => {
+      assert.ok(originals.has(frame), frame);
+      if (index) assert.ok(time > track[index - 1][0]);
+    });
+  }
+  const { director } = setup();
+  const firstPoses = new Set();
+  for (const kind of ['welcome', 'sit', 'companion', 'list_clear', 'bedtime', 'anniversary']) {
+    director.reset();
+    assert.ok(director.playInteraction(kind));
+    firstPoses.add(director.active.motion);
+    for (const stage of director.active.interaction.stages) assert.ok(poses[stage.motion]);
+  }
+  assert.equal(firstPoses.size, 6);
+});
+
 function setup() {
   let clock = 0;
   const context = { window: {}, performance: { now: () => clock } };
@@ -57,6 +80,47 @@ test('动作键表至少 8 态，优先级单调，且全部 anim 都在 manifes
   assert.ok(byKey.lifted > byKey.thinking && byKey.thinking > byKey.work, '优先级链断裂');
   assert.ok(byKey.work > byKey.celebrate && byKey.celebrate > byKey.wave, '优先级链断裂');
   assert.ok(byKey.wave > byKey.shy, '优先级链断裂');
+});
+
+test('横拖同向不重播，斜向防抖，转为上下拖不使用跑步，松手后恢复读通知', () => {
+  const { director, pet, scene, advance } = setup();
+  director.playFeedback('scan', 0, { reading: true });
+  director.drag(24, 3);
+  assert.equal(director.current(), 'runRight');
+  const count = pet.calls.length;
+  director.drag(11, 12);
+  assert.equal(pet.calls.length, count);
+  director.drag(-18, -3);
+  assert.equal(director.current(), 'runLeft');
+  assert.equal(pet.calls.at(-1), 'run');
+  director.drag(-2, -18);
+  assert.equal(director.active.motion, 'dangle');
+  director.drag(2, 16);
+  assert.equal(director.active.motion, 'descend');
+  assert.equal(scene.dataset.pose, 'pose-lowered');
+  assert.notEqual(pet.calls.at(-1), 'run');
+  director.endDrag();
+  assert.equal(director.current(), 'land');
+  advance(800);
+  director.tick();
+  assert.equal(director.active.source, 'read-notice');
+});
+
+test('横拖停住时收脚，继续拖时恢复，松手不再触发暂停', () => {
+  const { director, advance } = setup();
+  director.drag(-10, 0);
+  advance(250);
+  director.tick();
+  assert.equal(director.current(), 'grabbed');
+  director.drag(8, 0);
+  assert.equal(director.current(), 'runRight');
+  director.endDrag();
+  advance(250);
+  director.tick();
+  assert.equal(director.current(), 'land');
+  advance(600);
+  director.tick();
+  assert.equal(director.current(), 'idle');
 });
 
 test('冲突一：思考态占用时 mood 请求进队列，不抢帧', () => {
@@ -182,6 +246,9 @@ test('晚安打完哈欠后保持睡姿，激活一次就唤醒', () => {
   assert.equal(director.tick(), false);
   assert.equal(director.current(), 'sleep');
   assert.equal(director.wakeInteraction(), true);
+  assert.equal(director.active.motion, 'wake');
+  advance(920);
+  director.tick();
   assert.equal(director.current(), 'idle');
   assert.equal(director.wakeInteraction(), false);
 });
@@ -232,4 +299,294 @@ test('真实帧播放器在表现模式下钳住睡眠末帧，在循环模式�
   player.switchTo('sleep', 'loop');
   player.tick(2700);
   assert.equal(images.at(-1), sleep.frames[0].name);
+});
+
+function clipPlayer(random = Math.random) {
+  const draws = [];
+  const canvas = { dataset: {}, addEventListener() {}, getContext: () => ({
+    clearRect() {}, drawImage(...args) { draws.push(args); }, save() {}, restore() {},
+    translate() {}, rotate() {}, scale() {}, fillRect() {}, strokeRect() {}, fillText() {}
+  }) };
+  const context = { window: {}, document: { hidden: false, createElement: () => canvas },
+    Math: Object.assign(Object.create(Math), { random }), performance: { now: () => 0 }, requestAnimationFrame() {} };
+  vm.runInNewContext(['choreography.js', 'pet.js'].map(file => fs.readFileSync(path.join(RENDERER, file), 'utf8')).join('\n'), context);
+  const player = new context.window.PetController(canvas, null, () => {});
+  player.manifest = manifest;
+  player.originalFrames = new Map();
+  manifest.animations.forEach(a => {
+    player.animations.set(a.key, a);
+    for (const frame of a.frames) {
+      player.images.set(frame.name, frame.name);
+      player.originalFrames.set(frame.name, { ...frame, ox: a.ox });
+    }
+  });
+  return { player, canvas, draws };
+}
+
+test('同名基础动作跨来源仍要判断优先级，不能抢走任务或沿用旧优先级', () => {
+  const { director } = setup();
+  director.play('work', { source: 'task' });
+  assert.equal(director.playFeedback('file', 0), false);
+  assert.equal(director.active.source, 'task');
+  director.release('task');
+  assert.equal(director.active.source, 'feedback-file');
+  assert.equal(director.active.priority, 40);
+  director.play('work', { source: 'task' });
+  assert.equal(director.active.priority, 50);
+});
+
+test('拖拽、思考、读通知和提醒重叠，按优先级恢复未结束的请求', () => {
+  const { director, advance } = setup();
+  director.playFeedback('scan', 90, { reading: true });
+  director.play('thinking', { source: 'chat', motion: 'listen' });
+  director.drag(20, 0);
+  director.playFeedback('alarm', 90);
+  director.endDrag();
+  advance(800);
+  director.tick();
+  assert.equal(director.active.source, 'chat');
+  director.release('chat');
+  assert.equal(director.active.source, 'read-notice');
+  director.finishReading(false);
+  assert.equal(director.active.source, 'feedback-alarm');
+});
+
+test('拖拽期间任务推进只恢复最新阶段，过期或结束的请求不复活', () => {
+  const { director, advance } = setup();
+  director.drag(20, 0);
+  director.play('thinking', { source: 'task', ttl: 2000 });
+  director.play('work', { source: 'task', ttl: 2600 });
+  director.play('thinking', { source: 'chat', ttl: 500 });
+  director.endDrag();
+  advance(800);
+  director.tick();
+  assert.equal(director.current(), 'work');
+  assert.equal(director.active.expiresAt, 2600);
+  director.release('task');
+  assert.equal(director.current(), 'idle');
+});
+
+test('全部动作两两切换，核对优先级、画布、姿态、图集与收尾', t => {
+  const { Director } = setup();
+  const { player, canvas, draws } = clipPlayer();
+  const scene = { dataset: {} };
+  let clock = 0;
+  const d = new Director({ pet: player, scene, now: () => clock });
+  const cases = [];
+  const add = (name, priority, start) => cases.push({ name, priority, start });
+  for (const [key, action] of Object.entries(Director.ACTIONS)) {
+    if (action.priority >= 90) continue;
+    add(key, action.priority, () => d.play(key, { source: key }));
+  }
+  for (const [x,y] of [[-20,0],[20,0],[0,-20],[0,20]]) add('drag'+x+','+y, 100, () => d.drag(x,y));
+  add('grabbed', 100, () => d.play('grabbed', { source: 'drag' }));
+  add('land', 90, () => d.play('land', { source: 'drag', motion: 'settle' }));
+  for (const motion of ['peek','greet','nuzzle','hide']) {
+    add(motion, 30, () => d.play('wave', { source: 'activate', motion }));
+  }
+  add('wake', 20, () => d.play('sit', { source: 'awake', motion: 'wake' }));
+  add('listen', 60, () => d.play('thinking', { source: 'chat', motion: 'listen' }));
+  add('reading', 50, () => d.playFeedback('scan', 90, { reading: true }));
+  for (const score of [0,90,100]) {
+    for (const kind of ['welcome','sit','companion','list_clear','bedtime','anniversary']) {
+      add(kind+score, 41, () => d.playInteraction(kind, { replace: true, score }));
+    }
+    for (const id of ['scan','file','note','insert','voice','export','edit','ask','delete','alarm','chat','done']) {
+      add(id+score, 40, () => d.playFeedback(id, score));
+    }
+  }
+  const idle = ['idle2','sit','idle3','sleep','idle4','milk-tea'];
+  let checked = 0;
+  for (const sheets of [true, false]) {
+    player.sheets.clear();
+    if (sheets) for (const filename of fs.readdirSync(path.join(RENDERER, '../assets/nailong/clips'))) {
+      player.sheets.set(path.parse(filename).name, filename);
+    }
+    const starts = [...cases];
+    // 已挥手、陪做第二段、已经睡着时，也要能接住下一个动作。
+    for (const score of [0,90,100]) {
+      for (const kind of ['welcome','companion','bedtime']) {
+        starts.push({ name: kind+score+'/2', priority: 41, start: () => {
+          d.playInteraction(kind, { score });
+          clock = d.active.expiresAt;
+          d.tick();
+          assert.equal(d.active.interaction.index, 1);
+        } });
+      }
+    }
+    for (const key of idle) {
+      if (key === 'milk-tea' && !sheets) continue;
+      starts.push({ name: 'idle/'+key, priority: 0, start: () => player.switchTo(
+        key === 'milk-tea' ? 'idle' : key, 'once', key === 'milk-tea' ? player.clip(key) : null) });
+    }
+    for (const first of starts) for (const second of cases) {
+      const label = first.name + ' → ' + second.name + ' sheets=' + sheets;
+      clock = 0;
+      d.reset();
+      draws.length = 0;
+      first.start();
+      player.render(110);
+      const before = d.active;
+      second.start();
+      const sameDrag = before.source === 'drag' && second.name === 'land';
+      if (second.priority < first.priority && !sameDrag) {
+        assert.equal(d.active, before, label);
+      } else assert.equal(d.active.priority, second.priority, label);
+      player.render(150);
+      assert.equal(canvas.dataset.tier, ['base','close','full'][d.active.motion?.row], label);
+      assert.equal(scene.dataset.action, d.current(), label);
+      assert.equal(canvas.dataset.action, (Director.ACTIONS[d.current()]?.anim ??
+        (d.current() === 'yawn' ? 'idle4' : 'idle2')), label);
+      assert.equal(canvas.dataset.motion, d.active.motion?.id ?? d.active.motion ?? '', label);
+      assert.equal(canvas.dataset.facing, Director.ACTIONS[d.current()]?.facing, label);
+      assert.equal(scene.dataset.interaction, d.active.interaction?.kind, label);
+      assert.equal(scene.dataset.pose, d.active.motion?.id ? undefined : Director.ACTIONS[d.current()]?.pose || undefined, label);
+      assert.equal(player.hold, d.current() !== 'idle', label);
+      assert.ok(draws.every(args => args[0]), label);
+      d.endDrag();
+      d.finishReading(false);
+      for (let i = 0; i < 8 && d.current() !== 'idle'; i++) {
+        if (d.active.interaction?.kind === 'bedtime' && d.current() === 'sleep') d.wakeInteraction();
+        clock += 31000;
+        d.tick();
+        player.render(150);
+      }
+      assert.equal(d.current(), 'idle', label);
+      assert.equal(player.hold, false, label);
+      assert.equal(canvas.dataset.facing, undefined, label);
+      assert.equal(scene.dataset.pose, undefined, label);
+      assert.equal(d.pending, null, label);
+      assert.equal(d.waitingJobs.size, 0, label);
+      checked++;
+    }
+  }
+  t.diagnostic(checked + ' ordered transitions');
+});
+
+test('待机随机抽到奶茶后按原节奏跨两行，播完回待机，无图集时跳过', () => {
+  const { player, canvas, draws } = clipPlayer(() => 0.999);
+  player.switchTo('idle');
+  player.tick(30000);
+  assert.equal(canvas.dataset.action, 'idle');
+  assert.equal(player.lastIdle, 'idle');
+  player.sheets.set('milk-tea', 'tea.png');
+  player.tick(30000);
+  assert.equal(canvas.dataset.motion, 'milk-tea');
+  assert.equal(canvas.dataset.tier, undefined);
+  for (const time of [0, 650, 970, 1140, 1370, 1740, 2060, 2260, 2899]) player.tick(time);
+  assert.deepEqual(draws.filter(a => a[0] === 'tea.png').map(a => a.slice(1,3)),
+    [[0,0],[192,0],[384,0],[576,0],[0,208],[192,208],[384,208],[576,208]]);
+  player.tick(2900);
+  assert.equal(canvas.dataset.action, 'idle');
+  assert.equal(canvas.dataset.motion, '');
+  player.tick(30000);
+  assert.notEqual(canvas.dataset.motion, 'milk-tea');
+});
+
+test('按当前亲密度选择图集行，按原样片时长切帧并停住末帧', () => {
+  const { player, canvas, draws } = clipPlayer();
+  assert.equal(player.clip('note', 100), null);
+  player.sheets.set('note', 'note.webp');
+  for (const [score, row] of [[0,0], [89.99,0], [90,1], [99.99,1], [100,2]]) {
+    assert.equal(player.clip('note', score).row, row);
+  }
+  player.setHold(true);
+  player.switchTo('work', 'once', player.clip('note', 90));
+  for (const time of [0,389,390,690,1010,3500]) player.tick(time);
+  assert.deepEqual(draws.map(args => args.slice(1,3)), [[0,208],[192,208],[384,208],[576,208]]);
+  assert.equal(canvas.dataset.motion, 'note');
+});
+
+test('12 种操作分别使用自己的图集，拖拽后保留排队的动作和亲密度', () => {
+  const { director, pet, advance } = setup();
+  const { player } = clipPlayer();
+  pet.clip = player.clip.bind(player);
+  for (const id of ['scan','file','note','alarm','chat','insert','voice','done','export','edit','ask','delete']) {
+    player.sheets.set(id, id);
+    director.reset();
+    director.play('lifted', { source: 'drag' });
+    director.playFeedback(id, 100);
+    assert.equal(director.current(), 'lifted');
+    director.play('land', { source: 'drag' });
+    advance(800);
+    director.tick();
+    assert.equal(director.active.motion.id, id);
+    assert.equal(director.active.motion.row, 2);
+    advance(3000);
+    director.tick();
+    assert.equal(director.current(), 'idle');
+  }
+});
+
+test('成长互动按分数换图，晚安保持末帧直到唤醒', () => {
+  const { director, pet, advance } = setup();
+  const { player } = clipPlayer();
+  pet.clip = player.clip.bind(player);
+  for (const [kind,id] of Object.entries({welcome:'welcome',sit:'seat',companion:'focus',
+    list_clear:'clear',anniversary:'memory',bedtime:'sleep'})) {
+    player.sheets.set(id,id);
+    director.reset();
+    assert.ok(director.playInteraction(kind, { score: 95 }));
+    assert.equal(director.active.motion.id,id);
+    assert.equal(director.active.motion.row,1);
+  }
+  advance(1450);
+  director.tick();
+  assert.equal(director.current(),'sleep');
+  assert.equal(director.active.motion.first,3);
+  advance(60000);
+  assert.equal(director.tick(),false);
+  assert.ok(director.wakeInteraction());
+});
+
+test('规则解析够快时仍播完扫描，拖动中的失败不留下常驻动作', () => {
+  const { director, pet, advance } = setup();
+  const { player } = clipPlayer();
+  player.sheets.set('scan', 'scan');
+  pet.clip = player.clip.bind(player);
+  director.playFeedback('scan', 90, { reading: true });
+  advance(40);
+  director.finishReading(true);
+  assert.equal(director.active.motion.id, 'scan');
+  advance(1730);
+  director.tick();
+  assert.equal(director.current(), 'idle');
+  director.playFeedback('scan', 90, { reading: true });
+  director.play('lifted', { source: 'drag' });
+  director.finishReading(false);
+  director.release('drag');
+  assert.equal(director.current(), 'idle');
+});
+
+test('聊天 finally 释放思考态不会取消已经返回的答复动画', () => {
+  const { director, pet } = setup();
+  const { player } = clipPlayer();
+  player.sheets.set('chat', 'chat');
+  pet.clip = player.clip.bind(player);
+  director.playFeedback('chat', 100);
+  director.release('chat');
+  assert.equal(director.active.motion?.id, 'chat');
+});
+
+test('晚安期间不积压过时提醒，唤醒动作立即执行', () => {
+  const { director, advance } = setup();
+  director.playInteraction('bedtime');
+  advance(2700);
+  director.tick();
+  director.playFeedback('alarm', 100);
+  advance(60000);
+  director.wakeInteraction();
+  assert.equal(director.active.motion, 'wake');
+  assert.equal(director.pending, null);
+});
+
+test('陪坐时排队的提醒不会跨过晚安保留到唤醒', () => {
+  const { director, advance } = setup();
+  director.playInteraction('sit');
+  director.playFeedback('alarm', 100);
+  assert.ok(director.playInteraction('bedtime', { replace: true }));
+  advance(60000);
+  director.tick();
+  director.wakeInteraction();
+  assert.equal(director.active.motion, 'wake');
 });

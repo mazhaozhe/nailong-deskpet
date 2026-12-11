@@ -59,6 +59,7 @@ class TodoCreate(BaseModel):
 class TodoUpdate(BaseModel):
     title: Optional[str] = None
     deadline: Optional[datetime] = None
+    time_hint: str | None = Field(None, max_length=80)
     gap: Optional[str] = None
     status: Optional[TodoStatus] = None  # 用枚举收紧，拒绝任意字符串
     # 首次勾选完成时由后端在同一事务内结算亲密度。

@@ -73,11 +73,29 @@ test('native dragging has no JavaScript pointer state or movement handlers', () 
   assert.match(css, /body\.desktop \.pet-canvas\s*\{[^}]*app-region: drag/);
 });
 
-test('run, walk and stroll stay disabled', () => {
+test('扩展姿势的道具可以点中，离开该帧后恢复原点击范围', () => {
+  const { pet } = setup();
+  pet.clipMask = new Uint8ClampedArray(16);
+  pet.clipMask[7] = 255;
+  assert.equal(pet.hitTest({ x: 11, y: 20 }), true);
+  assert.equal(pet.hitTest({ x: 11, y: 21 }), false);
+  pet.switchTo('idle');
+  assert.equal(pet.hitTest({ x: 11, y: 20 }), false);
+});
+
+test('不自主移动，只有拖拽接管并指定方向后才能跑步', () => {
   const { pet } = setup();
   pet.switchTo('idle');
   for (const name of ['run', 'walk', 'stroll']) {
     assert.equal(pet.switchTo(name, true), false);
     assert.equal(pet.canvas.dataset.action, 'idle');
   }
+  assert.equal(pet.switchTo('run', 'loop', null, 0, 'right'), false);
+  pet.setHold(true);
+  assert.equal(pet.switchTo('run', 'loop', null, 0, 'right'), true);
+  assert.equal(pet.canvas.dataset.facing, 'right');
+  pet.tick(30100);
+  assert.equal(pet.canvas.dataset.action, 'run');
+  pet.switchTo('idle');
+  assert.equal(pet.canvas.dataset.facing, undefined);
 });

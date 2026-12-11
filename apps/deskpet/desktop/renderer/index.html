@@ -47,8 +47,9 @@
           </div>
           <div class="primary-actions"><button id="parseNotice" class="primary">拆成清单</button><button id="clearNotice" class="secondary">清空</button></div>
           <div id="parseStatus" class="status-text" role="status"></div>
+          <p id="checklistHelp" class="status-text" hidden></p>
           <div id="checklist" class="checklist"></div>
-          <div class="primary-actions"><button id="confirmChecklist" class="primary" disabled>确认落待办</button><button id="exportDocx" class="secondary">导出 docx</button></div>
+          <div class="primary-actions"><button id="confirmChecklist" class="primary" disabled>加入待办</button><button id="addChecklistItem" type="button" class="secondary" hidden>补一项</button><button id="exportDocx" class="secondary">导出 docx</button></div>
           <div id="exportResult" class="status-text"></div>
         </section>
         <section id="todosView" class="view">
@@ -70,6 +71,7 @@
         </section>
         <section id="interactionView" class="view">
           <div class="section-title"><h2>互动</h2></div>
+          <p class="status-text">亲密度达到 90 和 100 时，奶龙会换一套动作。已解锁的互动可以一直使用。</p>
           <ul id="growthActions" class="growth-actions">
             <li><button type="button" data-growth-action="welcome" data-tier="40" disabled>回来啦</button><span>40 档</span></li>
             <li><button type="button" data-growth-action="sit" data-tier="60" disabled>陪我坐会儿</button><span>60 档</span></li>
@@ -87,7 +89,7 @@
           <p>一个角色、一个桌面角落。这里的清单和提醒都由本地功能完成。</p>
           <h3>图像素材署名</h3>
           <p>素材与动作表来源：<a href="https://github.com/zhangkk833-byte/dsh-nailong-pet" data-external>zhangkk833-byte/dsh-nailong-pet</a>；上游图像：<a href="https://github.com/Maple498/nai-wa-codex-pet" data-external>Maple498/nai-wa-codex-pet</a>（Codex Pet v2）。</p>
-          <p>图像采用 <a href="https://creativecommons.org/licenses/by/4.0/" data-external>CC BY 4.0</a>。本项目原样使用已切分的 74 张 PNG 与 13 组动作表，未改帧、未补帧、未调色、未修改像素；仅编写本地交互与播放代码。</p>
+          <p>上游图像采用 <a href="https://creativecommons.org/licenses/by/4.0/" data-external>CC BY 4.0</a>。本项目保留了 74 张原始帧和 13 组基础动作，参考原图另绘 18 组三档互动（216 帧）和喝奶茶待机动作（8 帧），并重新编排播放节奏。</p>
           <p class="rights-note">上游不保证“奶龙”原型涉及的形象权、商标权或其他第三方权利；本项目不宣称该形象为原创。完整授权说明见随附 ASSET-LICENSE.md。</p>
         </section>
       </div>
@@ -130,6 +132,7 @@
   <script src="/static/actions.js"></script>
   <script src="/static/intents.js"></script>
   <script src="/static/task-scene.js"></script>
+  <script src="/static/choreography.js"></script>
   <script src="/static/pet.js"></script>
   <script src="/static/app.js"></script>
 </body>

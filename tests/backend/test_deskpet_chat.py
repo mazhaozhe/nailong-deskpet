@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -135,9 +136,13 @@ def _specs(primary, fallback=None):
 # ---------------------------------------------------------------------------
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    monkeypatch.setenv("DESKPET_DATA_DIR", str(tmp_path / "data"))
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    from apps.deskpet.backend import chat_memory, llm, model_counter
+    from apps.deskpet.backend import chat_memory, llm, model_counter, storage
+    monkeypatch.setattr(storage, "DB_PATH", data_dir / "deskpet.db")
+    with closing(storage.get_connection()) as conn:
+        storage.init_schema(conn)
     llm.gateway.reset()
     model_counter.reset()
     chat_memory.chat_sessions.reset()
@@ -517,3 +522,219 @@ def test_active_care_is_pure_rule_and_deterministic(env):
     assert first == second
     assert first.strip()
     assert model_counter.total() == 0
+
+
+@pytest.mark.parametrize("message", [
+    "好累", "我不好", "好想哭", "好难受", "你好烦", "好耶", "嗯我有点慌", "早八好困",
+    "谢谢但不行", "明早", "好想你", "今天还好吗", "好难啊", "怎么做才好", "hi你好烦",
+])
+def test_chat_short_messages_reach_the_model(env, monkeypatch, message):
+    _inject_key(monkeypatch)
+    model = FakeModel({"reply": "我在听。"})
+    _patch_model_layer(monkeypatch, {k: model for k in _specs({})})
+    body = _ask(_client(), message).json()
+    assert body["source"] == "model"
+
+
+@pytest.mark.parametrize("message,fragment", [
+    ("谢谢你呀！", "客气"), ("多谢啦", "客气"), ("晚安", "晚安"), ("拜拜", "回见"),
+    ("收到", "好"), ("奶龙在吗", "在"), ("你好呀", "在"),
+])
+def test_small_talk_matches_the_intent(env, message, fragment):
+    from apps.deskpet.backend import settings
+    settings.set_switch(settings.SWITCH_OFF)
+    c = _client()
+    c.post("/api/todos", json={"title": "交作业"}).raise_for_status()
+    body = _ask(c, message).json()
+    assert not body["degraded"]
+    assert fragment in body["data"]["reply"]
+    if fragment != "在":
+        assert "交作业" not in body["data"]["reply"]
+
+
+@pytest.mark.parametrize("message,mood", [
+    ("好累", "concerned"), ("今天有点难过", "concerned"), ("我好焦虑", "concerned"),
+    ("不想听建议，陪陪我", "calm"), ("终于搞定了", "proud"), ("我好开心", "cheer"),
+    ("今天不开心", "concerned"),
+])
+def test_offline_conversation_follows_the_mood(env, message, mood):
+    from apps.deskpet.backend import settings
+    settings.set_switch(settings.SWITCH_OFF)
+    c = _client()
+    c.post("/api/todos", json={"title": "填考核表"}).raise_for_status()
+    body = _ask(c, message).json()
+    assert body["degraded"] and "关" in body["degrade_reason"]
+    assert body["data"]["mood"] == mood
+    assert "填考核表" not in body["data"]["reply"]
+    assert "清单" not in body["data"]["reply"]
+
+
+def test_memory_counts_all_pending_and_finds_deadlines_beyond_six(env):
+    from apps.deskpet.backend import chat_memory, settings, storage
+    settings.set_switch(settings.SWITCH_OFF)
+    c = _client()
+    for i in range(9):
+        payload = {"title": f"核对编号{i}"}
+        if i in (7, 8):
+            payload["deadline"] = ["2027-01-01T13:00:00+08:00", "2027-01-01T08:00:00Z"][i - 7]
+        todo = c.post("/api/todos", json=payload).raise_for_status().json()["data"]
+    c.patch(f"/api/todos/{todo['id']}", json={"status": "done"}).raise_for_status()
+    c.post("/api/todos", json={"title": "晚一件", "deadline": "2027-01-01T08:00:00Z"}).raise_for_status()
+    with closing(storage.get_connection()) as conn:
+        facts = chat_memory.collect_facts(conn, UID_A)
+    assert facts.pending_count == 9 and len(facts.pending) == 6
+    assert "核对编号7" in facts.nearest_deadline
+    assert "9 件" in chat_memory.render_memory_block(facts)
+    assert "9 件" in _ask(c, "还有几件待办？").json()["data"]["reply"]
+    assert "核对编号7" in _ask(c, "哪件最急？").json()["data"]["reply"]
+
+
+@pytest.mark.parametrize("state", ["off", "auto", "on"])
+def test_offline_reason_is_available_but_not_part_of_the_conversation(env, state):
+    from apps.deskpet.backend import settings, chat_memory
+    settings.set_switch(state)
+    c = _client()
+    first = _ask(c, "好累").json()
+    second = _ask(c, "真的好累").json()
+    assert first["degraded"] and first["degrade_reason"]
+    assert first["data"]["reply"] != second["data"]["reply"]
+    history = chat_memory.chat_sessions.history(UID_A, "s-1")
+    assert all("开关" not in turn["content"] and "Key" not in turn["content"] for turn in history)
+
+
+@pytest.mark.parametrize("state", ["off", "auto", "on"])
+def test_model_switch_preserves_short_chat_and_notice_cutoffs(env, monkeypatch, state):
+    from apps.deskpet.backend import settings, model_counter
+    from apps.deskpet.backend.models import NoticeParseResult
+    settings.set_switch(state)
+    _inject_key(monkeypatch)
+
+    class ReplayModel(FakeModel):
+        def _once(self, schema, messages):
+            if schema is NoticeParseResult:
+                return {"raw": _FakeAIMessage(), "parsed": schema(items=[
+                    {"text": "上传回执", "action_evidence": "上传回执",
+                     "deadline_hint": "2027-01-05T09:00:00+08:00", "time_evidence": "明天上午九点前"},
+                    {"text": "缴费", "action_evidence": "缴费"},
+                ]), "parsing_error": None}
+            return super()._once(schema, messages)
+
+    _patch_model_layer(monkeypatch, {k: ReplayModel() for k in _specs({})})
+    c = _client()
+    assert _ask(c, "好累").json()["source"] == ("rule" if state == "off" else "model")
+    notice = "通知日期2027年1月4日。请在明天上午九点前上传回执，19:30前缴费。请在周五之前不要上传旧材料。"
+    body = c.post("/api/notice/parse", json={"notice_text": notice}).raise_for_status().json()
+    assert body["mode"] == ("rules" if state == "off" else "model")
+    assert [(i["text"], i["deadline_hint"]) for i in body["data"]["items"]] == [
+        ("上传回执", "2027-01-05T09:00:00+08:00"), ("缴费", "2027-01-05T19:30:00+08:00")]
+    assert model_counter.total() == (0 if state == "off" else 2)
+
+
+@pytest.mark.parametrize("message", ["不想聊待办", "别提醒我交作业", "今天不想聊清单", "我们聊点别的吧"])
+def test_offline_respects_request_for_a_break(env, message):
+    from apps.deskpet.backend import settings
+    settings.set_switch("off")
+    c = _client()
+    c.post("/api/todos", json={"title": "改论文"}).raise_for_status()
+    reply = _ask(c, message).json()["data"]["reply"]
+    assert not any(word in reply for word in ("改论文", "待办", "清单", "截止"))
+
+
+def test_offline_empty_deadline_answer_and_companionship(env):
+    from apps.deskpet.backend import settings
+    settings.set_switch("off")
+    c = _client()
+    assert "空" in _ask(c, "哪件最急？").json()["data"]["reply"]
+    assert "第 1 天" in _ask(c, "我们认识多久了").json()["data"]["reply"]
+
+
+@pytest.mark.parametrize("state", ["off", "auto", "on"])
+@pytest.mark.parametrize("message,expected", [
+    ("我没那么难过了", "calm"), ("我已经不焦虑了", "calm"), ("今天不紧张了", "calm"),
+    ("我还是没成功", "concerned"), ("没通过，好失落", "concerned"),
+    ("我一点也不开心", "concerned"), ("好消息是我终于通过了", "proud"),
+    ("别问了，陪我坐会儿", "calm"), ("😭😭", "concerned"), ("🎉", "cheer"),
+])
+def test_emotional_minimal_pairs_without_key(env, state, message, expected):
+    from apps.deskpet.backend import settings, model_counter
+    settings.set_switch(state)
+    result = _ask(_client(), message).raise_for_status().json()
+    data = result["data"]
+    assert result["source"] == "rule" and model_counter.total() == 0
+    assert data["mood"] == expected
+    assert not any(word in data["reply"] for word in ("还没说话", "清单", "待办"))
+    if expected == "calm":
+        assert "？" not in data["reply"]
+
+
+@pytest.mark.parametrize("followup", ["我好累", "真的好难过", "我有点焦虑", "我很紧张"])
+def test_request_to_listen_carries_into_the_next_turn_only_in_same_session(env, followup):
+    from apps.deskpet.backend import settings
+    settings.set_switch("off")
+    c = _client()
+    _ask(c, "我现在只想说说，先别问我问题", "quiet")
+    quiet = _ask(c, followup, "quiet").json()["data"]
+    regular = _ask(c, followup, "other").json()["data"]
+    assert "？" not in quiet["reply"] and quiet["reply"] != regular["reply"]
+    assert "？" in regular["reply"]
+
+
+def test_offline_followup_refers_to_a_real_item_and_respects_count(env):
+    from apps.deskpet.backend import settings
+    settings.set_switch("off")
+    c = _client()
+    for title in ("收拾书桌", "读小说", "洗杯子"):
+        c.post("/api/todos", json={"title": title}).raise_for_status()
+    _ask(c, "还有几件待办？")
+    assert "读小说" in _ask(c, "第二件呢？").json()["data"]["reply"]
+    assert "洗杯子" in _ask(c, "那第3件呢？").json()["data"]["reply"]
+    missing = _ask(c, "第四件呢？").json()["data"]["reply"]
+    assert "3 件" in missing and "洗杯子" not in missing
+    assert "读小说" not in _ask(c, "第二件衣服好看吗？").json()["data"]["reply"]
+
+
+def test_blank_model_answer_falls_back_instead_of_an_empty_bubble(env, monkeypatch):
+    _inject_key(monkeypatch)
+    _patch_model_layer(monkeypatch, _specs({"reply": "  "}))
+    body = _ask(_client(), "我好累").raise_for_status().json()
+    assert body["degraded"] and body["source"] == "rule" and body["degrade_reason"]
+    assert body["data"]["reply"].strip() and body["data"]["mood"] == "concerned"
+
+
+def test_unavailable_agent_can_still_listen_without_claiming_tool_success(env):
+    c = _client()
+    c.post("/api/agent/mode", json={"enabled": True}).raise_for_status()
+    try:
+        def ask(message):
+            return c.post("/api/agent/chat", json={"message": message, "session_id": "agent"}).raise_for_status().json()
+
+        reply = ask("今天有点难过")
+        assert reply["status"] == "degraded" and "Key" in reply["degrade_reason"]
+        assert reply.get("reply") and reply.get("mood") == "concerned"
+        assert not reply.get("growth")
+        tool = ask("帮我写一份报告保存到桌面")
+        assert tool["status"] == "degraded" and not tool.get("reply")
+        mixed = ask("好累，帮我打开网页")
+        assert mixed["status"] == "degraded" and not mixed.get("reply")
+    finally:
+        c.post("/api/agent/mode", json={"enabled": False}).raise_for_status()
+
+
+@pytest.mark.parametrize("text,mood", [
+    ("今天我最紧张的一件事是考试", "concerned"),
+    ("我没那么难过了，感觉不错", "calm"),
+    ("刚刚还以为自己没通过，结果通过了！", "proud"),
+    ("说是好消息，其实没通过", "concerned"),
+    ("我不想再听建议了，陪我坐一会儿", "calm"),
+    ("我不太想听建议，安静陪我一会就好", "calm"),
+    ("原来好开心，现在却有点焦虑", "concerned"),
+])
+def test_follow_current_mood_instead_of_an_unrelated_keyword(env, text, mood):
+    from apps.deskpet.backend import settings
+    settings.set_switch("off")
+    c = _client()
+    c.post("/api/todos", json={"title": "发票报销"}).raise_for_status()
+    data = _ask(c, text).json()["data"]
+    assert data["mood"] == mood and not any(t in data["reply"] for t in ("发票", "清单", "待办"))
+    if mood == "calm":
+        assert "？" not in data["reply"]

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from collections import defaultdict
+from dataclasses import replace
 from textwrap import wrap
 from typing import BinaryIO, Iterator, Literal
 
@@ -14,13 +15,13 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from apps.deskpet.backend import clock, notice_rules
 from apps.deskpet.backend.models import ChecklistItem, NoticeParseResult
+from apps.deskpet.backend.notice_actions import cancellation_identity, cancellation_keys
 from apps.deskpet.backend.notice_document_agent import (
     DocumentCandidate,
     ReviewedCandidate,
     extract_document_tasks,
     merge_document_locally,
-    review_document,
-    select_document,
+    reconcile_tasks,
 )
 from apps.deskpet.backend.notice_documents import DocumentPage, DocumentReadError, read_document
 from apps.deskpet.backend.schemas import NoticeParseResponse
@@ -28,20 +29,12 @@ from apps.deskpet.backend.schemas import NoticeParseResponse
 logger = logging.getLogger(__name__)
 
 DocumentMode = Literal["standard", "agent"]
-_DEADLINE_WORDS = re.compile(r"截止|截至|之前|以前|前交|日内|号前|点前|deadline|due\b", re.I)
 
 
-def _append_candidates(items: list[DocumentCandidate], text: str, source: str, *, ocr: bool = False,
-                       require_time: bool = False) -> None:
-    if not text.strip():
+def _append_block(items: list[DocumentCandidate], text: str, source: str, *, ocr: bool = False) -> None:
+    if not text.strip() or (ocr and all(len(line.strip()) < 2 for line in text.splitlines())):
         return
-    for item in notice_rules.parse_notice_by_rules(text, extract_deadline=False).items:
-        deadline = (notice_rules.extract_deadline_hint(item.text, require_time=require_time)
-                    if _DEADLINE_WORDS.search(item.text) else None)
-        items.append(DocumentCandidate(
-            id=str(len(items) + 1), text=item.text, category=item.category, source=source,
-            evidence=item.text, deadline=deadline, ocr=ocr,
-        ))
+    items.append(DocumentCandidate(str(len(items) + 1), text, "other", source, text, ocr=ocr))
 
 
 def _append_evidence(items: list[DocumentCandidate], text: str, source: str, *, ocr: bool = False) -> None:
@@ -65,41 +58,61 @@ def _checklist(items: list[ReviewedCandidate]) -> NoticeParseResult:
     return NoticeParseResult(items=checklist, summary=summary)
 
 
-async def _finish_notice(items: list[DocumentCandidate], mode: DocumentMode, agent_enabled: bool,
-                         warnings: list[str], *, evidence: list[DocumentCandidate] | None = None) -> NoticeParseResponse:
-    if not items:
+async def _finish_notice(blocks: list[DocumentCandidate], mode: DocumentMode, agent_enabled: bool,
+                         warnings: list[str], timing_notes: dict[str, list[DocumentCandidate]]) -> NoticeParseResponse:
+    if not blocks:
         return NoticeParseResponse(data=_checklist([]), mode="rules", warnings=[*warnings, "没有读到可拆解的文字。"])
 
-    now_iso = clock.to_iso(clock.real_now())
-    if mode == "agent" and agent_enabled:
-        if evidence is not None:
-            review = await extract_document_tasks(evidence, now_iso=now_iso)
-            reviewed = review.items if review.used_agent else merge_document_locally(items)
-        else:
-            review = await review_document(items, now_iso=now_iso)
-            reviewed = review.items
-        if any(item.deadline_conflict for item in reviewed):
-            warnings.append("有重复事项的截止时间不一致，请对照原文核对。")
-        return NoticeParseResponse(data=_checklist(reviewed), mode="agent" if review.used_agent else "rules",
-                                   degraded=bool(review.degrade_reason), degrade_reason=review.degrade_reason,
-                                   warnings=[*warnings, *review.warnings])
-
-    if mode == "agent":
+    anchors = set().union(*(notice_rules.publication_dates(block.text) for block in blocks))
+    published = next(iter(anchors)) if len(anchors) == 1 else None
+    if mode == "agent" and not agent_enabled:
         reason = "Agent 模式未开启，已使用本地规则"
-        return NoticeParseResponse(data=_checklist(merge_document_locally(items)), mode="rules",
-                                   degraded=True, degrade_reason=reason, warnings=warnings)
-
-    selected, used_model, reason = await select_document(items, now_iso=now_iso)
-    if any(item.deadline_conflict for item in selected):
+        review = None
+    else:
+        evidence: list[DocumentCandidate] = []
+        for block in blocks:
+            _append_evidence(evidence, block.text, block.source, ocr=block.ocr)
+        route = "notice/document/agent-review" if mode == "agent" else "notice/document/parse"
+        review = await extract_document_tasks(evidence, now_iso=clock.to_iso(clock.real_now()), route=route)
+        reason = review.degrade_reason
+    used_model = bool(review and review.used_agent)
+    candidates = []
+    for block in blocks:
+        cancelled = cancellation_keys(block.text)
+        if cancelled:
+            candidates = [candidate for candidate in candidates if cancellation_identity(candidate.text) not in cancelled]
+        notes = timing_notes.get(block.source)
+        text = "\n".join([block.text, *(note.text for note in notes)]) if notes else block.text
+        for index, item in enumerate(notice_rules.parse_notice_by_rules(text, reference_date=published).items, start=1):
+            title = item.text
+            if block.ocr:
+                title = re.sub(r"^去.{1,8}乘生(火?车)$", r"乘\1（站点请核对原图）", title)
+            candidates.append(DocumentCandidate(f"{block.id}.{index}", title, item.category,
+                                                block.source, item.action_evidence or item.text, item.deadline_hint,
+                                                block.ocr, item.time_hint, item.needs_review))
+            if notes and item.action_evidence and item.action_evidence.endswith(notes[-1].text.rstrip("。；;")):
+                action = candidates[-1]
+                candidates.extend(replace(action, id=f"{note.id}.time", source=note.source) for note in notes)
+    local_items = merge_document_locally(candidates)
+    if used_model:
+        items, restored = reconcile_tasks(review.items, local_items, blocks)
+        if restored:
+            warnings.append(f"规则补回 {restored} 项模型未覆盖的事项，请核对原文。")
+    else:
+        items = local_items
+    if any(item.deadline_conflict for item in items):
         warnings.append("有重复事项的截止时间不一致，请对照原文核对。")
-    return NoticeParseResponse(data=_checklist(selected), mode="model" if used_model else "rules",
+    if review:
+        warnings.extend(review.warnings)
+    result_mode = ("agent" if mode == "agent" else "model") if used_model else "rules"
+    return NoticeParseResponse(data=_checklist(items), mode=result_mode,
                                degraded=bool(reason), degrade_reason=reason, warnings=warnings)
 
 
 async def review_pasted_notice(text: str, *, agent_enabled: bool) -> NoticeParseResponse:
-    items: list[DocumentCandidate] = []
-    _append_candidates(items, text, "粘贴文本")
-    return await _finish_notice(items, "agent", agent_enabled, [])
+    blocks: list[DocumentCandidate] = []
+    _append_block(blocks, text, "粘贴文本")
+    return await _finish_notice(blocks, "agent", agent_enabled, [], {})
 
 
 def _pages(file: BinaryIO, filename: str) -> Iterator[tuple[int, DocumentPage | None]]:
@@ -114,8 +127,8 @@ def _line(event_type: str, **data) -> str:
 
 
 async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, agent_enabled: bool):
-    items: list[DocumentCandidate] = []
-    evidence: list[DocumentCandidate] | None = [] if mode == "agent" and agent_enabled else None
+    blocks: list[DocumentCandidate] = []
+    timing_notes: dict[str, list[DocumentCandidate]] = defaultdict(list)
     warning_locations: dict[str, list[str]] = defaultdict(list)
     processed = total = 0
     pages = _pages(file, filename)
@@ -124,11 +137,10 @@ async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, 
             if page is None:
                 yield _line("progress", stage="extract", processed=0, total=total)
                 continue
-            _append_candidates(items, page.text, page.location, require_time=mode == "agent")
-            _append_candidates(items, page.ocr_text, f"{page.location} · 图片", ocr=True, require_time=mode == "agent")
-            if evidence is not None:
-                _append_evidence(evidence, page.text, page.location)
-                _append_evidence(evidence, page.ocr_text, f"{page.location} · 图片", ocr=True)
+            _append_block(blocks, page.text, page.location)
+            if page.timing_for:
+                timing_notes[page.timing_for].append(blocks[-1])
+            _append_block(blocks, page.ocr_text, f"{page.location} · 图片", ocr=True)
             for warning in set(page.warnings):
                 warning_locations[warning].append(page.location)
             processed += 1
@@ -142,7 +154,7 @@ async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, 
             warnings.append(f"{affected}：{warning}")
 
         yield _line("progress", stage="review", processed=processed, total=total)
-        result = await _finish_notice(items, mode, agent_enabled, warnings, evidence=evidence)
+        result = await _finish_notice(blocks, mode, agent_enabled, warnings, timing_notes)
         yield _line("result", **result.model_dump(mode="json"))
     except DocumentReadError as exc:
         yield _line("error", message=str(exc))

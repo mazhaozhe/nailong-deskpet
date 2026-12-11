@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+import unicodedata
+from datetime import date, datetime, time, timedelta
 
+from apps.deskpet.backend import clock
 from apps.deskpet.backend.models import ChecklistItem, NoticeParseResult, VoiceParseResult
+from apps.deskpet.backend.notice_actions import CONDITION, find_actions, pending_cutoff
 
 
 # 关键词 → 类别（顺序敏感：先匹配的优先）
@@ -35,6 +38,189 @@ _DEADLINE_PATTERNS = [
     (re.compile(r"(\d{1,2})/(\d{1,2})"), "md"),
     (re.compile(r"(\d{1,2})月(\d{1,2})日"), "md"),
 ]
+
+_CUTOFF_BEFORE = re.compile(r"(?:截止(?:时间)?(?:为|是|至|到)?|截至|最迟|不晚于|\bdeadline|\bdue(?:\s+on)?)\s*:?\s*$", re.I)
+_CUTOFF_AFTER = re.compile(r"\s*(?:之前|以前|前(?![台往])|截止)")
+_DATE_WITH_YEAR = r"(\d{4})\s*(?:年|[-/])\s*(\d{1,2})\s*(?:月|[-/])\s*(\d{1,2})(?!\d)"
+_EXPLICIT_DATE = re.compile(r"(?<!\d)" + _DATE_WITH_YEAR)
+_PUBLICATION_DATE = re.compile(
+    r"(?:发消息是|消息日期|通知日期|发布日期|发布时间|发布于|发于)\s*[:：]?\s*" + _DATE_WITH_YEAR
+)
+_RELATIVE_LABEL = r"今天|明天|后天|(?:本|这|下)?(?:周|凋|星期)[一二三四五六日天]"
+_REVOKED = re.compile(r"(?:已(?:经)?|现已)(?:作废|取消|失效)")
+_TIME_PART = (
+    r"(?:T|(?P<period>下午|傍晚|晚上|中午|早上|上午|凌晨))?\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})"
+    r"(?::(?P<second>\d{2}))?(?:\s*(?P<zone>[Zz]|(?i:UTC|GMT)(?![A-Za-z])|[+-]\d{2}:?\d{2}))?"
+    r"(?![\d:+Zz-]|\s*(?i:UTC|GMT)[+-])"
+)
+_ITEM_DATETIME = re.compile(
+    r"(?<![\d/-])(?:(?P<year>\d{4})\s*[-/年]\s*)?(?P<month>\d{1,2})(?:[-/]|\s*月\s*)"
+    r"(?P<day>\d{1,2})(?:\s*[日号])?\s*(?:\((?:周|星期)[一二三四五六日天]\)\s*)?"
+    + _TIME_PART
+)
+_RELATIVE_DATETIME = re.compile(rf"(?P<label>{_RELATIVE_LABEL})\s*" + _TIME_PART)
+_WHEN = re.compile(
+    rf"(?P<label>{_RELATIVE_LABEL})|(?<![\d/-])(?:(?P<year>\d{{4}})\s*[-/年]\s*)?"
+    r"(?P<month>\d{1,2})\s*(?:[-/]|月)\s*(?P<day>\d{1,2})(?!\d)\s*[日号]?"
+    r"(?:\s*\((?:周|星期)[一二三四五六日天]\))?"
+)
+_HUMAN_CLOCK = re.compile(
+    r"(凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})"
+    r"\s*(?:[:：](\d{2})|(?:点|时(?!间))(?:钟)?(?:(\d{1,2})分?|(半|[一三]刻))?)"
+)
+_HOURS = "零 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十四 十五 十六 十七 十八 十九 二十 二十一 二十二 二十三".split()
+_PRIOR_EVENT = re.compile(r"(?P<person>我|他|她|你|自己)?(?P<event>下课|来取|取走)前|(?=.*(?:提前|先))(?=.*(?:放到|留在))")
+
+
+def _calendar_dates(text: str, pattern: re.Pattern[str]) -> set[date]:
+    dates = set()
+    for match in pattern.finditer(text):
+        try:
+            dates.add(date(*(int(part) for part in match.groups())))
+        except ValueError:
+            continue
+    return dates
+
+
+def publication_dates(text: str) -> set[date]:
+    return _calendar_dates(text, _PUBLICATION_DATE)
+
+
+def explicit_dates(text: str) -> set[date]:
+    return _calendar_dates(text, _EXPLICIT_DATE)
+
+
+def mentions_revocation(text: str) -> bool:
+    return bool(_REVOKED.search(text))
+
+
+def _relative_date(label: str, published: date) -> date:
+    if label in ("今天", "明天", "后天"):
+        return published + timedelta(days=("今天", "明天", "后天").index(label))
+    weekday = "一二三四五六日".index(label[-1].replace("天", "日"))
+    offset = weekday - published.weekday()
+    if label.startswith("下"):
+        offset += 7
+    elif not label.startswith(("本", "这")):
+        offset %= 7
+    return published + timedelta(days=offset)
+
+
+def clock_from_quote(quote: str) -> time | None:
+    matches = list(_HUMAN_CLOCK.finditer(quote))
+    if len(matches) != 1:
+        return None
+    period, hour_text, colon_minutes, minutes, fraction = matches[0].groups()
+    following = quote[matches[0].end():]
+    if following and following[0] in "零〇一二两三四五六七八九十半刻分多过左右":
+        return None
+    try:
+        hour = int(hour_text) if hour_text.isdecimal() else _HOURS.index(hour_text.replace("两", "二"))
+        minute = int(colon_minutes or minutes or 0) if fraction is None else {"半": 30, "一刻": 15, "三刻": 45}[fraction]
+        if period in {"傍晚", "晚上", "晚间"} and hour == 12:
+            return None
+        if period in {"中午", "下午", "傍晚", "晚上", "晚间"} and 0 < hour < 12:
+            hour += 12
+        elif period == "凌晨" and hour == 12:
+            hour = 0
+        return time(hour, minute)
+    except ValueError:
+        return None
+
+
+def _matched_date(fields: dict, published: date | None, today: date) -> date | None:
+    label = fields.get("label")
+    if label:
+        return _relative_date(label, published) if published else None
+    day = date(int(fields["year"] or (published or today).year), int(fields["month"]), int(fields["day"]))
+    if not fields["year"] and published and day < published:
+        return day.replace(year=day.year + 1) if published.month == 12 and day.month == 1 else None
+    return day
+
+
+def extract_item_deadline(text: str, *, published: date | None = None) -> datetime | None:
+    """Use an explicit cutoff only when this item contains one unambiguous date and time."""
+    text = unicodedata.normalize("NFKC", text)
+    if mentions_revocation(text):
+        return None
+    now = clock.real_now()
+    deadlines = set()
+    patterns = (_ITEM_DATETIME,) if published is None else (_ITEM_DATETIME, _RELATIVE_DATETIME)
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            if not (_CUTOFF_BEFORE.search(text[:match.start()]) or _CUTOFF_AFTER.match(text, match.end())):
+                continue
+            fields = match.groupdict()
+            hour = int(fields["hour"])
+            if fields["period"] in {"傍晚", "晚上"} and hour == 12:
+                return None
+            if fields["period"] in {"下午", "傍晚", "晚上"} and 1 <= hour < 12:
+                hour += 12
+            if fields["period"] == "凌晨" and hour == 12:
+                hour = 0
+            zone = fields["zone"]
+            offset = zone.upper() if zone else now.strftime("%z")
+            if offset in {"UTC", "GMT"}:
+                offset = "Z"
+            time_part = f"{hour:02d}:{fields['minute']}:{fields['second'] or '00'}{offset}"
+            try:
+                day = _matched_date(fields, published, now.date())
+                if day is not None:
+                    deadlines.add(datetime.fromisoformat(f"{day.isoformat()}T{time_part}"))
+            except ValueError:
+                return None
+    return next(iter(deadlines)) if len(deadlines) == 1 else None
+
+
+def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[datetime | None, str | None]:
+    conditional = bool(CONDITION.match(text))
+    text = CONDITION.sub("", text, count=1)
+    deadline = extract_item_deadline(text, published=published)
+    if deadline is not None:
+        return (None, f"{clock.format_local_deadline(deadline)} 之前") if conditional else (deadline, None)
+    if mentions_revocation(text):
+        return None, None
+    followup = _PRIOR_EVENT.search(text) if preceding else None
+    linked = bool(followup and (followup["event"] in preceding if followup["event"] else re.search(r"取走|来取|收走", preceding)))
+    if linked and (followup["person"] in {"你", "自己"} or (followup["person"] == "我" and "我" not in preceding)):
+        linked = False
+    attendance = bool(preceding and re.search(r"会议(?:调整到|改到|定在|安排在)", preceding)
+                      and re.search(r"参加|出席|到场", text) and not _WHEN.search(text))
+    time_text = unicodedata.normalize("NFKC", preceding if linked or attendance else text)
+    dates = list(_WHEN.finditer(time_text))
+    if not dates:
+        event_hint = re.search(r"下班后|下课后|下课前|来取前|取走前", time_text)
+        exact = clock_from_quote(time_text)
+        return None, event_hint[0] if event_hint else (f"{exact:%H:%M}" if exact else None)
+    if len(dates) != 1:
+        return None, None
+    match = dates[0]
+    now = clock.real_now()
+    try:
+        day = _matched_date(match.groupdict(), published, now.date())
+    except ValueError:
+        return None, None
+    tail = re.split(r"[，,|。；;]", time_text[match.end():], maxsplit=1)[0]
+    exact = clock_from_quote(tail)
+    clock_match = _HUMAN_CLOCK.search(tail)
+    after = tail[clock_match.end():] if clock_match else tail
+    cutoff = bool(linked or _CUTOFF_BEFORE.search(time_text[:match.start()]) or _CUTOFF_AFTER.match(after))
+    if linked and not conditional:
+        linked_deadline = extract_item_deadline(f"截止 {time_text[match.start():]}", published=published)
+        if linked_deadline is not None:
+            return linked_deadline, None
+    if not conditional and cutoff and day and exact and clock_match and not re.search(r"[:：]|左右|大约|差不多|(?:UTC|GMT)|[+-]\d", tail, re.I):
+        return datetime.combine(day, exact, tzinfo=now.tzinfo), None
+    date_label = day.isoformat() if day else match[0].strip().replace("凋", "周")
+    if exact and clock_match:
+        date_label += f" {exact:%H:%M}"
+    elif clock_match:
+        date_label += f" {clock_match[0].strip()}"
+    else:
+        period = re.match(r"\s*(凌晨|早上|上午|中午|下午|傍晚|晚上|晚间|全天)", tail)
+        if period:
+            date_label += f" {period[1]}"
+    return None, f"{date_label} 之前" if cutoff else date_label
 
 
 def _classify_line(line: str) -> str:
@@ -65,28 +251,38 @@ def extract_deadline_hint(text: str, *, require_time: bool = False) -> datetime 
     return None
 
 
-def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True) -> NoticeParseResult:
-    """规则版通知拆分。按标点/换行切句，逐句分类。"""
-    # 按换行、句号、分号、顿号切
-    raw_lines = re.split(r"[\n。；;，,、]+", notice_text)
+def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
+                          reference_date: date | None = None) -> NoticeParseResult:
+    """Keep requests and their constraints, excluding surrounding conversation."""
+    anchors = publication_dates(notice_text) if extract_deadline else set()
+    published = next(iter(anchors)) if len(anchors) == 1 else (reference_date if not anchors else None)
     items: list[ChecklistItem] = []
     seen = set()
-    for raw in raw_lines:
-        line = raw.strip().strip("：:【】").strip()
-        if not line or len(line) < 2:
+    for action in find_actions(notice_text):
+        timing_text = action.timing_evidence or action.evidence
+        conditional = bool(CONDITION.match(action.evidence))
+        unset = extract_deadline and pending_cutoff(timing_text)
+        deadline = hint = None
+        if unset:
+            hint = timing_text
+        elif extract_deadline:
+            deadline, hint = _timing(timing_text, published, preceding=action.preceding)
+            if conditional and deadline:
+                deadline, hint = None, f"{clock.format_local_deadline(deadline)} 之前"
+        title = action.title
+        if deadline is not None and " | " in title:
+            title = "，".join(field.strip() for field in title.split(" | ") if field.strip() and not field.lstrip().startswith("截止："))
+        key = (title, deadline, hint)
+        if key in seen:
             continue
-        if line in seen:
-            continue
-        seen.add(line)
-        category = _classify_line(line)
+        seen.add(key)
         items.append(ChecklistItem(
-            text=line, category=category, matched=False))
+            text=title, category=_classify_line(title), deadline_hint=deadline, time_hint=hint, action_evidence=action.evidence[:240],
+            needs_review=bool(conditional or unset or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12[:：]|十二点)", hint)))))
 
-    if not items:
-        items.append(ChecklistItem(
-            text=notice_text[:50], category="other", matched=False))
-
-    deadline = extract_deadline_hint(notice_text) if extract_deadline else None
+    # The legacy whole-notice field is safe only when every action shares that cutoff.
+    deadlines = {item.deadline_hint for item in items}
+    deadline = next(iter(deadlines)) if len(deadlines) == 1 else None
     summary = "、".join(i.text for i in items[:3])
     if len(items) > 3:
         summary += f" 等 {len(items)} 条"

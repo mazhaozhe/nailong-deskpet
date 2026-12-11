@@ -73,6 +73,8 @@ class ChecklistItem(BaseModel):
     needs_review: bool = False
     deadline_hint: datetime | None = None
     time_hint: str | None = Field(None, max_length=80)
+    action_evidence: str | None = Field(None, max_length=240, description="需要用户做事的原文引文")
+    time_evidence: str | None = Field(None, max_length=240, description="支持事项时间的原文引文")
 
 
 # ===========================================================================

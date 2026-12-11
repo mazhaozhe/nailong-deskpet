@@ -75,6 +75,8 @@ SEARCH_ALLOWED_HOSTS = {
 # 系统提示词（桌宠专用；注入面口径见 §2.D）
 SYSTEM_PROMPT = (
     "你是「奶龙」，一只住在本机桌面上的小桌宠，说话简短、口语化、用中文。\n"
+    "闲聊时接着用户刚说的细节聊，不主动调用工具。想倾诉就先听，分享喜事就一起高兴。"
+    "用户要做事时才动手，区分准备做、等待批准和已经完成，结果以工具实际返回为准。\n"
     "你可以使用工具帮用户做事：查资料/查天气（search_web）、打开网页（open_url）、"
     "读写文件、执行命令、生成文档。run_shell / write_file / edit_file / open_url "
     "需要用户在弹窗里批准后才会执行，被拒绝时不要换说法重试同一个危险动作。\n"
@@ -588,7 +590,15 @@ class AgentRuntime:
         if not self.get_mode():
             return self._degraded("Agent 模式未打开（第四态开关=关）")
         if not (importlib.import_module("os").environ.get(KEY_ENV, "") or "").strip():
-            return self._degraded("Agent 模式需要 Key：请先在设置里配置 DeepSeek Key")
+            from apps.deskpet.backend import chat_rules
+
+            result = self._degraded("Agent 模式需要 Key：请先在设置里配置 DeepSeek Key")
+            if re.search(r"帮我|替我|打开|搜索|查询|执行|生成|保存|下载|上传|发送|提醒我", message):
+                return result
+            reply = chat_rules.feeling_reply(chat_rules.normalize(message))
+            if reply:
+                result.update(reply=reply.reply, mood=reply.mood)
+            return result
 
         # 每日成本上限：与 gateway 同一账本、同一口径，超限降级给原因
         caps = settings.get_cost_caps()

@@ -4,6 +4,7 @@
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const isSubmitEnter = (event) => event.key === 'Enter' && !event.isComposing && event.keyCode !== 229;
   // 阶段 9：后端 deadline 是带时区的 ISO，<input type="datetime-local"> 只认本地
   // 时区的 YYYY-MM-DDTHH:mm。绝不能用 toISOString().slice(0,16)——那是 UTC，会差 8 小时。
   const toLocalInput = (iso) => {
@@ -14,10 +15,52 @@
     return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}`;
   };
 
+  const localInputWithOffset = (value) => {
+    const offset = -new Date(value).getTimezoneOffset();
+    const minutes = Math.abs(offset);
+    const hoursPart = String(Math.floor(minutes / 60)).padStart(2, '0');
+    const minutesPart = String(minutes % 60).padStart(2, '0');
+    return `${value}${offset < 0 ? '-' : '+'}${hoursPart}:${minutesPart}`;
+  };
+
+  function createTaskFields({ text, deadline, timeHint }) {
+    const fields = document.createElement('fieldset');
+    fields.className = 'task-fields';
+    const field = (label, control) => {
+      const wrapper = document.createElement('label');
+      wrapper.textContent = label;
+      wrapper.append(control);
+      fields.append(wrapper);
+    };
+    const title = document.createElement('textarea');
+    title.rows = 2;
+    title.required = true;
+    title.value = text;
+    field('事项内容', title);
+    const due = document.createElement('input');
+    due.type = 'datetime-local';
+    const initialDeadline = toLocalInput(deadline);
+    due.value = initialDeadline;
+    field('截止时间（可留空）', due);
+    const hint = document.createElement('input');
+    hint.type = 'text';
+    hint.maxLength = 80;
+    hint.value = timeHint || '';
+    field('时间备注（可留空）', hint);
+    return {
+      fields, title,
+      read: () => ({
+        text: title.value.trim(),
+        deadline: due.value === initialDeadline ? deadline : (due.value ? localInputWithOffset(due.value) : null),
+        timeHint: hint.value.trim() || null
+      })
+    };
+  }
+
   const todoTiming = (todo) => {
     if (todo.deadline) return `截止 · ${new Date(todo.deadline).toLocaleString('zh-CN')}`;
     if (todo.time_hint) return `时间安排 · ${todo.time_hint}`;
-    if (todo.source === 'notice') {
+    if (todo.source === 'notice' && todo.gap === todo.title) {
       // 旧版把提取到的日期写在标题里。仅展示已有文字，不把它当作提醒的截止值。
       const date = [...todo.title.matchAll(/\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])/g)].at(-1);
       if (date) {
@@ -59,7 +102,7 @@
     return [action, ...needed].filter(Boolean).join('，') || text;
   };
   // 会话 5：动作调度的常量从 actions.js 取（单一事实源，不在两处各写一份优先级）
-  const { ActionDirector, PRIORITY } = window;
+  const { ActionDirector } = window;
   const intents = window.DeskpetIntents || { detectOpenIntent: () => null, detectTaskIntent: () => null };
   const growthReasonLabels = {
     chat: '有效聊天', todo_on_time: '完成待办', todo_late: '逾期补做',
@@ -178,7 +221,7 @@
       this.todos = [];
       this.checklist = [];
       this.checklistConfirmation = null;
-      this.deadlineHint = null;
+      this.checklistReady = false;
       this.noticeFile = null;
       this.noticeBusy = false;
       this.keyConfigured = false;
@@ -187,8 +230,7 @@
       this.bubbleTimer = null;
       this.pointer = null;
       this.todosLoaded = false;
-      // 阶段 9：待办行下方的问答区，同一时刻只允许一个展开
-      this.qaOpen = null;
+      this.todoPanel = null;
       // ---- 会话 3：hover 展开的聊天框 ----
       this.chatSession = crypto.randomUUID ? crypto.randomUUID() : `chat-${Date.now()}`;
       this.chatTurns = [];       // 最近 ≤6 轮，回传做 history 播种（后端有记录时以后端为准）
@@ -239,26 +281,16 @@
       if (command.type === 'lift') { this.handleLift(command); return; }
       if (command.type === 'pet-activate') { this.activatePet({ openOnly: true }); return; }
       if (command.type === 'interaction') { this.showView('interaction'); return; }
+      if (command.type === 'due-reminder') { this.feedback('alarm'); return; }
       if (command.type === 'growth-refresh') { this.syncGrowth().catch(() => {}); return; }
       if (command.type === 'open') this.openPanel();
     }
 
-    // 往上拖（主进程 native-click.js 判位移 ≥6px 且 dy<0 才发）：
-    // 抬起 → lifted，松手 → land 再回 idle。
-    handleLift({ phase, dy } = {}) {
-      const moved = Number(dy) || 0;
+    handleLift({ phase, dx = 0, dy = 0 } = {}) {
       if (phase === 'begin' || phase === 'move') {
-        if (moved <= -6 || phase === 'move') {
-          this.director.play('lifted', { source: 'drag' });
-        }
-        return;
-      }
-      if (phase === 'end') {
-        // 只有当动作确实还挂在拖拽来源上才落一次地，避免松手后多播一次
-        if (this.director.active && this.director.active.source === 'drag') {
-          // 同源接管：land 直接顶掉自己占着的 lifted（跨来源的低优先级只能排队）
-          this.director.play('land', { ttl: 780, source: 'drag' });
-        }
+        this.director.drag(dx, dy);
+      } else if (phase === 'end') {
+        this.director.endDrag();
       }
     }
 
@@ -266,7 +298,7 @@
     onActionChange(key, interaction) {
       if (!this.taskScene) return;      // 构造期回调兜底（director 先于部分字段就位）
       this.renderInteraction(key, interaction);
-      if (this.taskScene.visible && ['lifted', 'land', 'idle'].includes(key)) this.hideTaskScene();
+      if (this.taskScene.visible && (this.director.active.source === 'drag' || key === 'idle')) this.hideTaskScene();
       queueMicrotask(() => this.playPendingGrowthAction());
     }
 
@@ -300,17 +332,19 @@
 
 
       $('#parseNotice').addEventListener('click', () => this.parseNotice());
-      $('#clearNotice').addEventListener('click', () => {
-        $('#noticeText').value = '';
-        this.setNoticeFile(null);
-      });
+      $('#clearNotice').addEventListener('click', () => this.clearNotice());
       this.bindNoticeFiles();
       $('#confirmChecklist').addEventListener('click', () => this.confirmChecklist());
+      $('#addChecklistItem').addEventListener('click', () => {
+        this.checklist.push({ text: '', category: 'other' });
+        this.renderChecklist({ editLast: true });
+        this.feedback('insert');
+      });
       $('#exportDocx').addEventListener('click', () => this.exportDocx());
       $('#addTodo').addEventListener('click', () => this.addTodo());
       $('#voiceParse').addEventListener('click', () => this.parseVoice());
       $('#voiceText').addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') return;
+        if (!isSubmitEnter(event)) return;
         event.preventDefault();
         this.parseVoice();
       });
@@ -324,7 +358,10 @@
       $('#muted').addEventListener('change', (event) => { if (this.shell) this.shell.setMuted(event.target.checked); });
       $('#nightTheme').addEventListener('change', (event) => this.setTheme(event.target.checked ? 'night' : 'day'));
       $('#testNotification').addEventListener('click', async () => {
-        if (this.shell) await this.shell.testNotification();
+        if (this.shell) {
+          if (await this.shell.testNotification()) this.feedback('alarm');
+          else this.toast('系统通知暂时不可用。');
+        }
         else this.toast('浏览器预览不弹系统通知，桌面壳内可用');
       });
       $('#zoomPet').addEventListener('click', () => $('#petCanvas').classList.toggle('zoomed'));
@@ -341,8 +378,18 @@
       if (this.machine.state === 'collapsed' || openOnly) this.openPanel({ react: true });
       else {
         this.closePanel();
-        if (!this.director.active.interaction) this.director.play('wave', { source: 'activate' });
+        if (!this.director.active.interaction) this.reactToTouch();
       }
+    }
+
+    reactToTouch() {
+      const now = performance.now();
+      this.touchCount = now - (this.lastTouchAt ?? -Infinity) < 1800 ? this.touchCount + 1 : 1;
+      this.lastTouchAt = now;
+      const score = this.growth?.intimacy ?? 0;
+      const motion = this.touchCount >= 3 ? 'hide' : score >= 75 && this.touchCount === 2 ? 'nuzzle'
+        : score >= 40 ? 'greet' : 'peek';
+      this.director.play('wave', { source: 'activate', motion, ttl: 960 });
     }
 
     openPanel({ react = false } = {}) {
@@ -359,14 +406,14 @@
       if (this.director.active.interaction?.kind === 'welcome') this.director.release('interaction');
     }
 
-    showView(name, { react = false } = {}) {
+    showView(name, { react = false, refreshTodos = true } = {}) {
       const opening = this.machine.state === 'collapsed';
       if (opening) this.machine.transition('open');
       this.machine.transition(name);
       $('#panel').hidden = false;
       $$('.view').forEach((view) => view.classList.toggle('active', view.id === `${name}View`));
       $$('.panel-tabs [data-view]').forEach((button) => button.classList.toggle('active', button.dataset.view === name));
-      if (name === 'todos') this.loadTodos().catch(() => {});
+      if (name === 'todos' && refreshTodos) this.loadTodos().catch(() => {});
       if (name === 'settings') { this.loadKeyStatus().catch(() => {}); this.loadModelSwitch().catch(() => {}); }
       if (opening || this.panelWasHidden) this.refreshOpenPanel({ opening, react });
     }
@@ -377,7 +424,7 @@
       const growth = await this.syncGrowth({ panelOpen }).catch(() => null);
       if (react && this.machine.state !== 'collapsed' && !this.director.active.interaction &&
           !growth?.action_events?.some(({ kind }) => kind === 'welcome')) {
-        this.director.play('wave', { source: 'activate' });
+        this.reactToTouch();
       }
     }
 
@@ -556,7 +603,7 @@
         this.setChatPinned(this.chatBusy || Boolean(input.value.trim()));
       });
       input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') {
+        if (isSubmitEnter(event)) {
           event.preventDefault();
           this.sendChat();
         }
@@ -583,7 +630,7 @@
       send.disabled = this.chatBusy || !input.value.trim();
     }
 
-    appendChat(kind, text) {
+    appendChat(kind, text, reason = '') {
       const log = $('#chatLog');
       if (!log) return null;
       const item = document.createElement('li');
@@ -592,6 +639,13 @@
       // 模型输出一律 textContent：CSP 禁 inline script，也绝不 innerHTML 拼回复
       body.textContent = String(text || '');
       item.append(body);
+      if (reason) {
+        const status = document.createElement('small');
+        status.textContent = '本地回复';
+        status.title = reason;
+        status.setAttribute?.('aria-label', reason);
+        item.append(status);
+      }
       log.append(item);
       log.scrollTop = log.scrollHeight;
       return item;
@@ -613,6 +667,10 @@
       if (item && item.parentNode) item.parentNode.removeChild(item);
     }
 
+    feedback(id, options) {
+      this.director?.playFeedback(id, this.growth?.intimacy ?? 0, options);
+    }
+
     chatMoodAnimation(mood) {
       // mood 只影响表情/语气，不改任何文字内容；未知值回 idle。
       // 返回值是 actions.js 里的动作键（anim 映射仍只有这一份，不再另写一套）。
@@ -630,7 +688,7 @@
     // ---- 会话 5：思考态 + 本地意图（都不烧模型） ----
     beginThinking(source) {
       // ttl 是兜底：请求挂死也必须能自己回落，不许永远卡在思考态
-      this.director.play('thinking', { ttl: 15000, source });
+      this.director.play('thinking', { ttl: 15000, source, motion: 'listen' });
     }
 
     endThinking(source) {
@@ -638,7 +696,7 @@
     }
 
     // 「打开网址」「玩一局/写文档」在本地就判掉：不等后端、不花 token。
-    async handleLocalIntent(text) {
+    handleLocalIntent(text) {
       const open = intents.detectOpenIntent(text);
       if (open) {
         this.appendChat('user', text);
@@ -684,14 +742,14 @@
       if (!input) return;
       const text = input.value.trim();
       if (!text || this.chatBusy) return;
+      input.value = '';
+      // 本地意图在两种聊天模式共用，先处理再选择后端路由。
+      if (this.handleLocalIntent(text)) { this.updateChatSend(); return; }
       // 会话 4：Agent 模式打开 → 走完整 Agent（全工具、需审批、可联网）
       if (this.agentMode) {
         await this.sendAgentChat(text);
         return;
       }
-      // 会话 5：本地意图优先（打开网址 / 玩一局 / 写文档）
-      if (await this.handleLocalIntent(text)) { input.value = ''; return; }
-      input.value = '';
       this.chatBusy = true;
       this.setChatPinned(true);
       this.updateChatSend();
@@ -704,19 +762,14 @@
           message: text,
           session_id: this.chatSession,
           request_id: turn.id,
-          history: this.chatTurns.slice(-12)
+          history: this.chatTurns.slice()
         });
         this.clearChatTyping(typing);
         const reply = (result.data && result.data.reply) || '……';
-        this.appendChat('pet', reply);
-        this.chatTurns.push({ role: 'assistant', content: reply });
-        this.chatTurns = this.chatTurns.slice(-12);
+        this.finishChatTurn(turn, reply, result.degraded ? result.degrade_reason : '');
         this.endThinking('chat');
         this.renderGrowth(result.growth);
-        if (result.data && result.data.mood) {
-          this.director.play(this.chatMoodAnimation(result.data.mood),
-            { priority: PRIORITY.MOOD, ttl: 2200, source: 'chat-mood' });
-        }
+        if (result.data?.reply) this.feedback('chat', { fallback: this.chatMoodAnimation(result.data.mood) });
       } catch (error) {
         this.clearChatTyping(typing);
         this.endThinking('chat');
@@ -737,9 +790,16 @@
       this.chatRetry = null;
       if (retry?.text === text && retry.mode === mode) return retry;
       this.appendChat('user', text);
-      this.chatTurns = this.chatTurns.slice(-11);
-      this.chatTurns.push({ role: 'user', content: text });
       return { id: crypto.randomUUID(), text, mode };
+    }
+
+    finishChatTurn(turn, reply, reason = '') {
+      this.appendChat('pet', reply, reason);
+      // ChatTurn 限 400 个 Unicode 字符，只裁剪回传历史，界面和本轮输入保留全文。
+      const historyText = (text) => Array.from(text).slice(0, 400).join('');
+      this.chatTurns.push({ role: 'user', content: historyText(turn.text) },
+        { role: 'assistant', content: historyText(reply) });
+      this.chatTurns = this.chatTurns.slice(-12);
     }
 
     retryChatTurn(input, turn, error) {
@@ -825,9 +885,6 @@
 
     async sendAgentChat(text) {
       const input = $('#chatInput');
-      // 会话 5：Agent 链路同样先处理本地意图（打开网址在 Agent 模式下也走同一条白名单）
-      if (await this.handleLocalIntent(text)) { input.value = ''; return; }
-      input.value = '';
       this.chatBusy = true;
       this.setChatPinned(true);
       this.updateChatSend();
@@ -847,13 +904,12 @@
         const reply = result.status === 'ok'
           ? (result.reply || '……')
           : (result.reply || result.degrade_reason || '这次没做成，等下再试。');
-        this.appendChat('pet', reply);
-        this.chatTurns.push({ role: 'assistant', content: reply });
-        this.chatTurns = this.chatTurns.slice(-12);
+        this.finishChatTurn(turn, reply, result.mood && result.status === 'degraded' ? result.degrade_reason : '');
         this.endThinking('agent');
         this.renderGrowth(result.growth);
-        this.director.play(result.status === 'ok' ? 'celebrate' : 'shy',
-          { ttl: 2000, source: 'agent-mood' });
+        if (result.status === 'ok') this.feedback('chat', { fallback: 'celebrate' });
+        else if (result.mood) this.director.play(this.chatMoodAnimation(result.mood), { ttl: 2000, source: 'agent-mood' });
+        else this.director.play('shy', { ttl: 2000, source: 'agent-mood' });
       } catch (error) {
         this.clearChatTyping(typing);
         this.retryChatTurn(input, turn, error);
@@ -978,7 +1034,7 @@
     playGrowthAction(kind, options = {}) {
       const days = this.growth?.anniversary?.days_known;
       const text = options.text ?? (kind === 'anniversary' && days ? `认识你的第 ${days} 天` : interactionText[kind]);
-      if (!this.director.playInteraction(kind, { ...options, text }) && options.replace) {
+      if (!this.director.playInteraction(kind, { ...options, text, score: this.growth?.intimacy }) && options.replace) {
         this.toast('奶龙正在忙，等它空下来再试。');
       }
     }
@@ -1000,9 +1056,10 @@
       this.todosLoaded = true;
       $('#todoCount').textContent = String(this.todos.length);
       const list = $('#todoList');
+      const editor = this.todoPanel?.matches('.task-editor') ? this.todoPanel : null;
+      const focused = editor?.contains(document.activeElement) ? document.activeElement : null;
       list.replaceChildren();
-      // 列表重建 = 旧的问答区随之消失，引用要一起清掉，否则会留着个游离节点
-      this.qaOpen = null;
+      this.todoPanel = null;
       if (!this.todos.length) {
         const empty = document.createElement('div');
         empty.className = 'empty-state';
@@ -1025,6 +1082,9 @@
             const result = await this.api.patch(`/todos/${todo.id}`, { status: checkbox.checked ? 'done' : 'pending' });
             checkbox.checked = result.data.status === 'done';
             this.renderGrowth(result.growth);
+            if (checkbox.checked && !result.growth?.action_events?.some(
+              e => e.kind === 'list_clear' || e.kind === 'anniversary'
+            )) this.feedback('done');
             this.loadTodos().catch(() => this.toast('待办已保存，列表暂时没能刷新。'));
           } catch (error) {
             checkbox.checked = todo.status === 'done';
@@ -1036,52 +1096,124 @@
         const body = document.createElement('div');
         const title = document.createElement('strong');
         const timing = todoTiming(todo);
-        const fromNotice = todo.source === 'notice';
-        title.textContent = fromNotice ? noticeActionTitle(todo.title, timing !== '无截止时间') : todo.title;
+        const legacyNotice = todo.source === 'notice' && todo.gap === todo.title;
+        title.textContent = legacyNotice ? noticeActionTitle(todo.title, timing !== '无截止时间') : todo.title;
         const detail = document.createElement('small');
-        const gap = fromNotice && todo.gap?.trim() === todo.title.trim() ? '' : todo.gap;
-        detail.textContent = `${timing}${gap ? ` · 还差 ${gap}` : ''}`;
+        detail.textContent = [timing, todo.deadline && todo.time_hint, !legacyNotice && todo.gap && `还差 ${todo.gap}`]
+          .filter(Boolean).join(' · ');
         body.append(title, detail);
-        // 阶段 9：每条待办一个「问」入口（只读问答，不写库、不改状态）
-        const actions = document.createElement('div');
-        actions.className = 'todo-actions';
-        const ask = document.createElement('button');
-        ask.type = 'button';
-        ask.className = 'secondary qa-toggle';
-        ask.textContent = '问';
-        ask.setAttribute('aria-label', `问一句：${todo.title}`);
-        ask.addEventListener('click', () => this.toggleTodoQa(row, todo));
-        const remove = document.createElement('button');
-        remove.textContent = '删';
-        remove.setAttribute('aria-label', `删除 ${todo.title}`);
-        remove.addEventListener('click', async () => {
-          await this.api.delete(`/todos/${todo.id}`);
-          await Promise.all([this.loadTodos(), this.loadGrowth()]);
-        });
-        actions.append(ask, remove);
-        if (todo.status !== 'done') {
-          const companion = document.createElement('button');
-          companion.type = 'button';
-          companion.className = 'todo-companion';
-          companion.textContent = '陪我做这项';
-          companion.hidden = !this.growth?.unlocked_tiers?.includes(75);
-          companion.addEventListener('click', () => this.playGrowthAction('companion', { text: todo.title, replace: true }));
-          body.append(companion);
-        }
-        row.append(checkbox, body, actions);
+        row.append(checkbox, body, this.todoActions(row, todo));
         list.append(row);
+        if (editor?.dataset.todoId === todo.id) {
+          list.append(editor);
+          this.todoPanel = editor;
+          focused?.focus({ preventScroll: true });
+        }
       }
       const pending = this.todos.filter((todo) => todo.status !== 'done').length;
       $('#catchupSummary').textContent = pending ? `还有 ${pending} 条待完成，奶龙会按截止时间提醒。` : '这一批都完成了，做得很好。';
       this.updateBubbleSummary();
     }
 
+    todoActions(row, todo) {
+      const details = document.createElement('details');
+      details.className = 'todo-actions';
+      details.setAttribute('name', 'todo-actions');
+      const summary = document.createElement('summary');
+      summary.textContent = '操作';
+      summary.setAttribute('aria-label', `操作：${todo.title}`);
+      const actions = document.createElement('div');
+      const action = (label, className, run) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className;
+        button.textContent = label;
+        button.addEventListener('click', () => {
+          details.open = false;
+          summary.focus();
+          run();
+        });
+        actions.append(button);
+        return button;
+      };
+      action('编辑', 'todo-edit', () => this.editTodo(row, todo));
+      action('问一句', 'qa-toggle', () => this.toggleTodoQa(row, todo));
+      if (todo.status !== 'done') {
+        const companion = action('陪我做', 'todo-companion', () => {
+          this.playGrowthAction('companion', { text: todo.title, replace: true });
+        });
+        companion.hidden = !this.growth?.unlocked_tiers?.includes(75);
+      }
+      action('删除', 'todo-delete', async () => {
+        try {
+          await this.api.delete(`/todos/${todo.id}`);
+          await Promise.all([this.loadTodos(), this.loadGrowth()]);
+          this.feedback('delete');
+        } catch (error) {
+          this.toast(`删除操作未完成：${error.message}`);
+        }
+      });
+      details.append(summary, actions);
+      return details;
+    }
+
+    editTodo(row, todo) {
+      this.todoPanel?.remove();
+      const form = document.createElement('form');
+      form.className = 'task-editor';
+      form.dataset.todoId = todo.id;
+      const editor = createTaskFields({ text: todo.title, deadline: todo.deadline, timeHint: todo.time_hint });
+      const actions = document.createElement('div');
+      actions.className = 'primary-actions';
+      const save = document.createElement('button');
+      save.type = 'submit';
+      save.className = 'primary';
+      save.textContent = '保存';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'secondary';
+      cancel.textContent = '取消';
+      cancel.addEventListener('click', () => {
+        form.previousElementSibling?.querySelector('summary')?.focus();
+        form.remove();
+        this.todoPanel = null;
+      });
+      const status = document.createElement('div');
+      status.className = 'status-text error';
+      status.setAttribute('role', 'status');
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (save.disabled) return;
+        const { text, deadline, timeHint } = editor.read();
+        if (!text) { status.textContent = '请填写事项内容。'; return; }
+        editor.fields.disabled = save.disabled = cancel.disabled = true;
+        status.textContent = '';
+        try {
+          const result = await this.api.patch(`/todos/${todo.id}`, { title: text, deadline, time_hint: timeHint });
+          this.renderGrowth(result.growth);
+          this.feedback('edit');
+        } catch (error) {
+          status.textContent = `保存失败：${error.message}`;
+          editor.fields.disabled = save.disabled = cancel.disabled = false;
+          return;
+        }
+        form.remove();
+        if (this.todoPanel === form) this.todoPanel = null;
+        await this.loadTodos().catch(() => this.toast('待办已保存，列表暂时没能刷新。'));
+      });
+      actions.append(save, cancel);
+      form.append(editor.fields, actions, status);
+      row.after(form);
+      this.todoPanel = form;
+      editor.title.focus();
+    }
+
     // ---- 阶段 9：待办内一问一答（只聊当前这一条，不写库） ----
     toggleTodoQa(row, todo) {
-      if (this.qaOpen) {
-        const sameRow = this.qaOpen.dataset.todoId === todo.id;
-        this.qaOpen.remove();
-        this.qaOpen = null;
+      if (this.todoPanel) {
+        const sameRow = this.todoPanel.matches('.todo-qa') && this.todoPanel.dataset.todoId === todo.id;
+        this.todoPanel.remove();
+        this.todoPanel = null;
         if (sameRow) return;
       }
       const panel = document.createElement('div');
@@ -1103,13 +1235,13 @@
       const submit = () => this.askTodo(todo, panel);
       send.addEventListener('click', submit);
       input.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') return;
+        if (!isSubmitEnter(event)) return;
         event.preventDefault();
         submit();
       });
       panel.append(input, send, answer);
       row.after(panel);
-      this.qaOpen = panel;
+      this.todoPanel = panel;
       input.focus();
     }
 
@@ -1118,7 +1250,7 @@
       const send = panel.querySelector('.qa-send');
       const answer = panel.querySelector('.qa-answer');
       const question = (input.value || '').trim();
-      if (!question) return;            // 空问题不发请求
+      if (!question || send.disabled) return;
       send.disabled = true;
       answer.classList.remove('degraded', 'error');
       answer.textContent = '正在问…';
@@ -1126,6 +1258,7 @@
         const result = await this.api.post('/task/qa', { todo_id: todo.id, question });
         const content = (result && result.content) || '';
         const degraded = Boolean(result && (result.degraded || result.type === 'degrade'));
+        if (degraded || result?.type === 'done') this.feedback('ask');
         if (degraded) {
           // 降级必须看得见：灰底 + 明确的「模型没干活」口径，不许当成功
           answer.classList.add('degraded');
@@ -1216,11 +1349,15 @@
       name.textContent = file?.name || '';
       name.title = file?.name || '';
       $('#removeNoticeFile').hidden = !file;
-      $('#noticeText').disabled = Boolean(file);
+      $('#noticeText').disabled = this.noticeBusy || Boolean(file);
       $('#parseStatus').textContent = '';
-      this.checklist = [];
-      this.deadlineHint = null;
-      this.renderChecklist();
+      this.resetChecklist();
+    }
+
+    clearNotice() {
+      $('#noticeText').value = '';
+      this.setNoticeFile(null);
+      this.updateBubbleSummary();
     }
 
     setNoticeBusy(busy) {
@@ -1230,6 +1367,7 @@
         .forEach((control) => { control.disabled = busy; });
       $('#noticeText').disabled = busy || Boolean(this.noticeFile);
       if (busy) $('#noticeDropZone').classList.remove('drag-over');
+      this.updateChecklistControls({ syncRows: true });
     }
 
     async parseNotice() {
@@ -1240,9 +1378,8 @@
 
       this.showView('notice');
       this.setNoticeBusy(true);
-      this.checklist = [];
-      this.deadlineHint = null;
-      this.renderChecklist();
+      this.feedback('scan', { reading: true });
+      this.resetChecklist();
       const mode = this.agentMode ? 'agent' : 'standard';
       const label = this.agentMode ? 'Agent 文档模式' : '普通模式';
       const status = $('#parseStatus');
@@ -1256,16 +1393,14 @@
             status.textContent = `${label} · ${phase}${count}${location ? ` · ${location}` : ''}`;
           })
           : await this.api.post('/notice/parse', { notice_text: text, mode, use_v4_pro: false });
-        this.checklist = (result.data.items || []).map((item) => ({
-          ...item, text: noticeActionTitle(item.text, Boolean(item.deadline_hint || item.time_hint))
-        }));
-        this.deadlineHint = file ? null : (result.data.deadline_hint || null);
+        this.checklist = result.data.items || [];
+        this.checklistReady = true;
         this.renderChecklist();
         this.renderTodoStrip(this.checklist.map((item) => item.text));
         if (this.machine.state === 'notice') this.machine.transition('checklist');
         const degraded = Boolean(result.degraded);
         const outcome = { model: '模型抽取完成', rules: '本地规则完成', agent: 'Agent 复核完成' }[result.mode];
-        const message = this.checklist.length ? `提取到 ${this.checklist.length} 项，请核对后确认` : '未提取到待办';
+        const message = this.checklist.length ? `提取到 ${this.checklist.length} 项，请核对拆解结果` : '未提取到待办';
         status.textContent = [
           `${label} · ${outcome} · ${message}`,
           result.degrade_reason, ...(result.warnings || [])
@@ -1274,42 +1409,35 @@
           result.mode === 'rules' ? '（规则版）' : '', degraded);
         if (degraded && !this.keyConfigured && !this.keyPromptDismissed) $('#keyPrompt').hidden = false;
       } catch (error) {
-        if (file) {
-          status.textContent = `${label} · 文档处理失败\n${error.message}`;
-          this.setBubble('文档处理失败，请查看通知页。', '', true);
-        } else {
-          const pieces = text.split(/[。；;\n]/).map((part) => part.trim()).filter(Boolean);
-          this.checklist = pieces.map((piece) => ({ text: noticeActionTitle(piece, false), category: 'deliverable', matched: false }));
-          this.renderChecklist();
-          this.renderTodoStrip(this.checklist.map((item) => item.text));
-          if (this.machine.state === 'notice') this.machine.transition('checklist');
-          this.setBubble('本地服务暂时没回应，我先按页面规则分了几条。', '（规则版，未调模型）', true);
-          status.textContent = `${label} · 页面规则完成\n${error.message}`;
-        }
+        status.textContent = `${label} · 拆解失败，${file ? '已保留所选文件' : '已保留原文'}，可重试。\n${error.message}`;
+        this.setBubble('这次拆解没完成，请查看通知页。', '', true);
       } finally {
+        this.director?.finishReading(this.checklistReady);
         this.setNoticeBusy(false);
       }
     }
 
-    renderChecklist() {
-      const container = $('#checklist');
+    resetChecklist() {
+      this.checklist = [];
       this.checklistConfirmation = null;
-      container.replaceChildren();
-      this.checklist.forEach((item, index) => {
+      this.checklistReady = false;
+      this.renderChecklist();
+    }
+
+    renderChecklist({ editLast = false } = {}) {
+      const container = $('#checklist');
+      const cards = document.createDocumentFragment();
+      let focusTarget;
+      this.checklist.forEach((item) => {
         const card = document.createElement('div');
         card.className = 'check-card';
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.id = `check-${index}`;
-        checkbox.checked = Boolean(item.matched);
-        checkbox.title = '勾选表示这条已经完成；未勾选项会落入待办';
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'danger check-delete';
+        remove.textContent = '删除';
         const body = document.createElement('div');
-        const category = document.createElement('span');
-        category.className = 'category';
-        category.textContent = item.category;
         const text = document.createElement('p');
-        text.textContent = item.text;
-        body.append(category, text);
+        body.append(text);
         const sources = item.sources?.length ? item.sources : [item.source].filter(Boolean);
         if (sources.length) {
           const source = document.createElement('small');
@@ -1317,61 +1445,106 @@
           source.textContent = `出处 · ${sources.join('、')}`;
           body.append(source);
         }
-        const deadline = toLocalInput(item.deadline_hint);
-        if (deadline || item.time_hint || item.needs_review) {
-          const details = document.createElement('small');
-          details.className = 'check-source';
-          details.textContent = [
-            deadline ? `截止 · ${deadline.replace('T', ' ')}` : item.time_hint ? `时间安排 · ${item.time_hint}` : '',
+        const timing = document.createElement('small');
+        timing.className = 'check-source';
+        const refresh = () => {
+          text.textContent = item.text || '新事项';
+          remove.setAttribute('aria-label', `删除：${text.textContent}`);
+          const deadline = toLocalInput(item.deadline_hint);
+          timing.textContent = [
+            deadline && `截止 · ${deadline.replace('T', ' ')}`,
+            item.time_hint && `时间备注 · ${item.time_hint}`,
             item.needs_review ? '请核对原文' : ''
           ].filter(Boolean).join(' · ');
-          body.append(details);
+          timing.hidden = !timing.textContent;
+        };
+        const edit = document.createElement('details');
+        edit.className = 'check-edit';
+        const summary = document.createElement('summary');
+        summary.textContent = '编辑';
+        edit.append(summary);
+        const createEditor = () => {
+          const editor = createTaskFields({ text: item.text, deadline: item.deadline_hint, timeHint: item.time_hint });
+          editor.fields.disabled = this.noticeBusy || Boolean(this.checklistConfirmation);
+          edit.append(editor.fields);
+          editor.fields.addEventListener('input', () => {
+            const { text, deadline, timeHint } = editor.read();
+            Object.assign(item, { text, deadline_hint: deadline, time_hint: timeHint });
+            refresh();
+            this.updateChecklistControls();
+          });
+          return editor.title;
+        };
+        remove.addEventListener('click', () => {
+          const neighbor = card.nextElementSibling || card.previousElementSibling;
+          this.checklist = this.checklist.filter((entry) => entry !== item);
+          card.remove();
+          this.renderTodoStrip(this.checklist.map((entry) => entry.text));
+          this.updateChecklistControls();
+          (neighbor?.querySelector('.check-delete') || $('#addChecklistItem')).focus();
+        });
+        refresh();
+        body.append(timing, edit);
+        card.append(body, remove);
+        cards.append(card);
+        if (editLast && item === this.checklist.at(-1)) {
+          edit.open = true;
+          focusTarget = createEditor();
+        } else {
+          summary.addEventListener('click', createEditor, { once: true });
         }
-        card.append(checkbox, body);
-        container.append(card);
       });
+      container.replaceChildren(cards);
+      this.updateChecklistControls({ syncRows: true });
+      focusTarget?.focus();
+    }
+
+    updateChecklistControls({ syncRows = false } = {}) {
+      const locked = this.noticeBusy || Boolean(this.checklistConfirmation);
+      if (syncRows) {
+        $$('#checklist .check-delete, #checklist fieldset').forEach((control) => { control.disabled = locked; });
+      }
+      const add = $('#addChecklistItem');
+      add.hidden = !this.checklistReady;
+      add.disabled = locked;
+      const help = $('#checklistHelp');
+      help.hidden = !this.checklistReady || locked;
+      help.textContent = this.checklist.length ? '可编辑内容和时间，也可删除不需要的事项。' : '清单为空，可以补一项。';
       const button = $('#confirmChecklist');
-      button.disabled = this.checklist.length === 0;
-      button.textContent = '确认落待办';
+      const count = this.checklist.length;
+      const ready = count > 0 && this.checklist.every((item) => item.text.trim());
+      button.disabled = this.noticeBusy || (!this.checklistConfirmation && !ready);
+      button.textContent = this.checklistConfirmation ? (this.noticeBusy ? '正在提交…' : '重试确认')
+        : `加入待办${count ? `（${count}）` : ''}`;
     }
 
     async confirmChecklist() {
       const button = $('#confirmChecklist');
       if (this.noticeBusy || button.disabled || !this.checklist.length) return;
-      button.disabled = true;
-      button.textContent = '正在提交…';
+      if (!this.checklistConfirmation) {
+        const items = this.checklist.map((item) => ({
+          text: item.text.trim(), category: item.category,
+          deadline_hint: item.deadline_hint ?? null, time_hint: item.time_hint ?? null
+        }));
+        // 请求超时后仍可能已经落库，重试须回传同一份清单和确认编号。
+        this.checklistConfirmation = { confirmation_id: crypto.randomUUID(), items };
+      }
       this.setNoticeBusy(true);
-      let confirmed = false;
+      const count = this.checklistConfirmation.items.length;
+      let saved = false;
       try {
-        if (!this.checklistConfirmation) {
-          const items = this.checklist.map((item, index) => {
-            const checkbox = $(`#check-${index}`);
-            checkbox.disabled = true;
-            return {
-              text: item.text,
-              category: item.category,
-              matched: checkbox.checked,
-              deadline_hint: item.deadline_hint ?? null,
-              time_hint: item.time_hint ?? null
-            };
-          });
-          // 请求超时也可能已落库，重试须带回同一份选择和确认编号。
-          this.checklistConfirmation = {
-            confirmation_id: crypto.randomUUID(), items, deadline_override: this.deadlineHint
-          };
-        }
         await this.api.post('/notice/confirm', this.checklistConfirmation);
-        confirmed = true;
+        saved = true;
+        this.clearNotice();
         await Promise.all([this.loadTodos(), this.loadGrowth()]);
-        this.director.play('work', { ttl: 2600, source: 'checklist' });
+        this.feedback('file');
         const pending = this.pendingTodos();
         this.setBubble(this.reminderLine(pending), this.nearestDeadline(pending));
-        this.showView('todos');
+        if (['notice', 'checklist'].includes(this.machine.state)) this.showView('todos', { refreshTodos: false });
+        this.toast(`已加入 ${count} 项待办`);
       } catch (error) {
-        this.toast(confirmed ? '清单已保存，列表刷新失败，请重新打开待办页。' : error.message);
+        this.toast(saved ? '清单已保存，列表刷新失败，请重新打开待办页。' : `确认失败，可重试：${error.message}`);
       } finally {
-        button.textContent = confirmed ? '清单已确认' : '重试确认';
-        button.disabled = confirmed;
         this.setNoticeBusy(false);
       }
     }
@@ -1396,7 +1569,10 @@
           ? `置信度 ${Math.round(data.confidence * 100)}%`
           : '置信度未知';
         // 回填，不落库：用户改完点「添加」才走 addTodo()
-        if (title) $('#todoTitle').value = title;
+        if (title) {
+          $('#todoTitle').value = title;
+          this.feedback('voice');
+        }
         if (data.deadline) $('#todoDeadline').value = toLocalInput(data.deadline);
         if (result && result.degraded) {
           // 降级也要说清楚：这是规则解析的结果，不是模型给的
@@ -1422,6 +1598,7 @@
       const title = $('#todoTitle').value.trim();
       if (!title) return;
       await this.api.post('/todos', { title, deadline: $('#todoDeadline').value || null, gap: $('#todoGap').value, source: 'manual' });
+      this.feedback('note');
       $('#todoTitle').value = '';
       $('#todoDeadline').value = '';
       $('#todoGap').value = '';
@@ -1431,7 +1608,6 @@
     async exportDocx() {
       if (!this.todos.length) { $('#exportResult').textContent = '还没有待办可导出。'; return; }
       $('#exportResult').textContent = '正在本机生成 docx…';
-      this.director.play('work', { ttl: 2600, source: 'export' });
       try {
         const result = await this.api.post('/export/docx', { todo_ids: this.todos.map((todo) => todo.id), title: '待办交付清单' });
         const link = document.createElement('a');
@@ -1439,6 +1615,7 @@
         link.textContent = '下载待办交付清单.docx';
         link.download = '';
         $('#exportResult').replaceChildren(link);
+        this.feedback('export');
       } catch (error) { $('#exportResult').textContent = error.message; }
     }
 

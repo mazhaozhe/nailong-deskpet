@@ -26,8 +26,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from apps.deskpet.backend import storage
-from apps.deskpet.backend.models import PersonaStage, TodoStatus
+from apps.deskpet.backend import clock, storage
+from apps.deskpet.backend.models import PersonaStage
 
 # ---- 短期记忆上限（与 schemas._MAX_TURNS / _MAX_HISTORY_ITEMS 对齐） ----
 MAX_TURNS = 6                 # 最多 6 轮（user + assistant 各一条 = 12 条）
@@ -52,31 +52,25 @@ class MemoryFacts:
     stage_cn: str = "初识"
     pending: list[str] = field(default_factory=list)
     nearest_deadline: str = ""
+    pending_total: int = 0
 
     @property
     def pending_count(self) -> int:
-        return len(self.pending)
+        return max(self.pending_total, len(self.pending))
 
 
 def collect_facts(conn, user_id: str) -> MemoryFacts:
     """读 growth / todos（全是只读查询，按 uid 隔离）。"""
-    g = storage.get_growth(conn, user_id)
-    todos = storage.list_todos(conn, user_id)
-    pending = [t for t in todos if t.status != TodoStatus.DONE]
-
-    nearest = ""
-    stamps = [t for t in pending if t.deadline is not None]
-    if stamps:
-        first = min(stamps, key=lambda t: t.deadline)
-        nearest = (f"「{first.title}」在 "
-                   f"{first.deadline.strftime('%Y-%m-%d %H:%M')} 前")
+    days, score = storage.chat_profile(conn, user_id)
+    total, titles, first = storage.pending_summary(conn, user_id, limit=6)
 
     return MemoryFacts(
-        days_known=g.days_known,
-        intimacy=g.intimacy,
-        stage_cn=_STAGE_CN.get(g.stage, "初识"),
-        pending=[str(t.title) for t in pending][:6],
-        nearest_deadline=nearest,
+        days_known=days,
+        intimacy=score,
+        stage_cn=_STAGE_CN[clock.stage_for_days(days)],
+        pending=titles,
+        pending_total=total,
+        nearest_deadline=f"「{first[0]}」在 {clock.format_local_deadline(first[1])} 前" if first else "",
     )
 
 
@@ -88,7 +82,8 @@ def render_memory_block(facts: MemoryFacts) -> str:
     ]
     if facts.pending_count:
         titles = "、".join(f"「{t}」" for t in facts.pending)
-        lines.append(f"- 目前 {facts.pending_count} 件待办没做完：{titles}")
+        subset = f"（仅列前 {len(facts.pending)} 件）" if facts.pending_count > len(facts.pending) else ""
+        lines.append(f"- 目前 {facts.pending_count} 件待办没做完{subset}：{titles}")
         if facts.nearest_deadline:
             lines.append(f"- 最近的一件：{facts.nearest_deadline}")
     else:

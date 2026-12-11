@@ -192,7 +192,7 @@ async def parse_notice(req: NoticeParseRequest,
       - 降级（开关=关 / 无 Key / 校验不过 / 超成本上限 / 网络失败）：
         回落 notice_rules 规则拆分，degraded=True + 明确 degrade_reason，
         前端不得渲染成报错。
-    deadline 仍走前端单通道（Step 0-1 口径不变）。
+    桌面端核对各事项的日期后，在确认请求中逐条回传。
     """
     from apps.deskpet.backend.notice_rules import parse_notice_by_rules
 
@@ -201,15 +201,22 @@ async def parse_notice(req: NoticeParseRequest,
 
         return await review_pasted_notice(req.notice_text, agent_enabled=agent_runtime.AgentRuntime.get_mode())
 
+    now_iso = clock.to_iso(clock.real_now())
     out = await gateway.invoke(
         schema=NoticeParseResult,
-        messages=notice_to_checklist.build_messages(
-            req.notice_text, clock.to_iso(clock.real_now())),
+        messages=notice_to_checklist.build_messages(req.notice_text, now_iso),
         route="notice/parse", capability="parse_notice",
         prefer_manual=req.use_v4_pro)
     if out.data is not None:
-        return NoticeParseResponse(data=out.data, mode="model", degraded=out.degraded,
-                                   degrade_reason=out.degrade_reason)
+        from apps.deskpet.backend.notice_document_agent import ground_pasted_tasks
+
+        data, restored = ground_pasted_tasks(out.data, req.notice_text, now_iso)
+        if out.data.items and not data.items:
+            return NoticeParseResponse(data=parse_notice_by_rules(req.notice_text), mode="rules",
+                                       degraded=True, degrade_reason="模型行动引用核对失败，已保留本地清单")
+        return NoticeParseResponse(data=data, mode="model", degraded=out.degraded,
+                                   degrade_reason=out.degrade_reason,
+                                   warnings=[f"规则补回 {restored} 项模型未覆盖的事项，请核对原文。"] if restored else [])
     return NoticeParseResponse(
         data=parse_notice_by_rules(req.notice_text),
         mode="rules", degraded=True, degrade_reason=out.degrade_reason)
@@ -224,13 +231,21 @@ async def parse_notice_document(request: Request, filename: str = Query(min_leng
     if Path(filename).suffix.lower() not in DOCUMENT_SUFFIXES:
         raise HTTPException(415, UNSUPPORTED_NOTICE_FILE)
 
+    limit_detail = "文件超过 50 MB，请缩小文件后重试。"
+    try:
+        declared_size = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        declared_size = 0
+    if declared_size > _MAX_NOTICE_UPLOAD_BYTES:
+        raise HTTPException(413, limit_detail)
+
     file = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode="w+b")
     try:
         size = 0
         async for chunk in request.stream():
             size += len(chunk)
             if size > _MAX_NOTICE_UPLOAD_BYTES:
-                raise HTTPException(413, "文件超过 50 MB，请缩小文件后重试。")
+                raise HTTPException(413, limit_detail)
             file.write(chunk)
         if not size:
             raise HTTPException(400, "文件是空的。")
@@ -247,7 +262,7 @@ async def confirm_checklist(req: ChecklistConfirmRequest, request: Request,
                             conn=Depends(get_conn)) -> ChecklistConfirmResponse:
     """用户对照卡确认后，把未勾选项落成 TodoItem。不用模型。
 
-    粘贴通知沿用整份通知的日期，文档对照卡可逐条回传日期。
+    桌面端逐条提交日期，deadline_override 用于兼容旧客户端。
     """
     created = storage.create_notice_todos(
         conn, _uid(request),
@@ -298,8 +313,12 @@ async def task_qa(req: TaskQARequest, request: Request,
     if todo is None:
         return {"type": "error", "content": "未找到关联任务，请核对任务 ID",
                 "degraded": False}
+    deadline = clock.format_local_deadline(todo.deadline) if todo.deadline else "未设置"
+    timing = f"截止：{deadline}"
+    if todo.time_hint:
+        timing += f"；时间备注：{todo.time_hint}"
     ctx = (f"「{todo.title}」（状态：{'已完成' if todo.status == TodoStatus.DONE else '进行中'}"
-           f"；截止：{todo.deadline.strftime('%Y-%m-%d %H:%M') if todo.deadline else '未设置'}"
+           f"；{timing}"
            f"；还差：{todo.gap or '未填写'}）")
     out = await gateway.invoke(
         schema=TaskQAAnswer,
@@ -345,7 +364,7 @@ async def chat(req: ChatRequest, request: Request,
 
     三种短路（都不烧模型）：
       1. 空消息 → chat_rules.empty_reply()，200 + source=rule（不 500、不空白）；
-      2. 纯打招呼/道谢 → chat_rules.simple_reply()，顺手带一句真实待办；
+      2. 纯打招呼/道谢 → chat_rules.simple_reply()，按意图回应；
       3. 模型不可用 → chat_rules.fallback_reply()，degraded=true + 原因。
 
     记忆：
@@ -373,12 +392,13 @@ async def chat(req: ChatRequest, request: Request,
 
     if chat_rules.is_empty(text):
         return ChatResponse(
-            data=chat_rules.empty_reply(), degraded=False,
+            data=chat_rules.empty_reply(text), degraded=False,
             source="rule", source_detail="空消息：规则提示，未调用模型")
 
-    if chat_rules.is_simple(text):
+    simple = chat_rules.simple_reply(text, facts)
+    if simple:
         response = ChatResponse(
-            data=chat_rules.simple_reply(text, facts), degraded=False,
+            data=simple, degraded=False,
             source="rule", source_detail="纯打招呼/道谢：规则回复，零模型调用")
     else:
         out = await gateway.invoke(
@@ -388,16 +408,17 @@ async def chat(req: ChatRequest, request: Request,
                 memory_block=chat_memory.render_memory_block(facts),
                 history=history),
             route="chat", capability="free_chat")
-        if out.data is not None:
+        if out.data is not None and out.data.reply.strip():
             response = ChatResponse(
                 data=out.data, degraded=out.degraded,
                 degrade_reason=out.degrade_reason, source="model",
                 source_detail=("已降级本地 ollama-local，不是云端模型"
                                if out.degraded else ""))
         else:
+            previous = next((t["content"] for t in reversed(history) if t["role"] == "user"), "")
             response = ChatResponse(
-                data=chat_rules.fallback_reply(out.degrade_reason, facts),
-                degraded=True, degrade_reason=out.degrade_reason,
+                data=chat_rules.fallback_reply(text, facts, previous),
+                degraded=True, degrade_reason=out.degrade_reason or "模型返回空回复，已使用本地规则",
                 source="rule", source_detail="模型不可用：规则兜底，页面不空白")
 
     if response.data.reply.strip():
@@ -483,7 +504,9 @@ async def export_docx(req: ExportDocxRequest, request: Request,
         status = "✓" if t.status == TodoStatus.DONE else "□"
         lines.append(f"- {status} **{t.title}**")
         if t.deadline:
-            lines.append(f"  - 截止：{t.deadline.strftime('%Y-%m-%d %H:%M')}")
+            lines.append(f"  - 截止：{clock.format_local_deadline(t.deadline)}")
+        if t.time_hint:
+            lines.append(f"  - 时间备注：{t.time_hint}")
         if t.gap:
             lines.append(f"  - 还差：{t.gap}")
         lines.append("")

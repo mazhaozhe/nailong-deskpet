@@ -17,6 +17,11 @@ def parse_iso(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
+def format_local_deadline(when: datetime) -> str:
+    """与桌面清单使用同一个系统时区展示截止时间。"""
+    return when.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 def to_iso(dt: datetime) -> str:
     """datetime → ISO 字符串（带时区）。
 

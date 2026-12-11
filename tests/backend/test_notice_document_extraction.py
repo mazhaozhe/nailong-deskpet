@@ -17,6 +17,54 @@ def read(file, name):
     return result
 
 
+def test_ocr_rejoins_wrapped_lines_and_keeps_distinct_paragraphs():
+    from apps.deskpet.backend.notice_documents import _merge_wrapped_ocr_lines
+
+    lines = ("实验课提醒", "请提交P", "DF格式的实验报告。", "在群里回复座位号")
+    bounds = [(0, 0, 60, 16), (1, 34, 150, 50), (2, 55, 115, 71), (0, 90, 100, 106)]
+    boxes = [[(left, top), (right, top), (right, bottom), (left, bottom)]
+             for left, top, right, bottom in bounds]
+    assert _merge_wrapped_ocr_lines(lines, boxes) == (
+        "实验课提醒", "请提交PDF格式的实验报告。", "在群里回复座位号",
+    )
+
+
+def test_ocr_reuses_identical_pixels_within_document_only(monkeypatch):
+    from types import SimpleNamespace
+    from apps.deskpet.backend import notice_documents
+
+    calls = []
+
+    def recognize(image):
+        color = image.getpixel((0, 0))
+        calls.append(color)
+        return SimpleNamespace(txts=[str(color)], boxes=None)
+
+    monkeypatch.setattr(notice_documents, "_local_ocr", lambda: recognize)
+    ocr = notice_documents._DocumentOcr()
+    with Image.new("RGB", (20, 10), "white") as first, Image.new("RGB", (20, 10), "black") as second:
+        assert ocr.recognize(first) == (("(255, 255, 255)",), "")
+        assert ocr.recognize(first) == (("(255, 255, 255)",), "")
+        assert ocr.recognize(second) == (("(0, 0, 0)",), "")
+        notice_documents._DocumentOcr().recognize(first)
+    assert calls == [(255, 255, 255), (0, 0, 0), (255, 255, 255)]
+
+
+def test_word_cells_keep_run_order_breaks_and_nested_tables():
+    document = Document()
+    table = document.add_table(rows=1, cols=3)
+    left, center, right = table.rows[0].cells
+    left.text = "提交"
+    left.paragraphs[0].add_run("报告").bold = True
+    center.text = "甲\t乙\n丙"
+    right.text = "另附"
+    right.add_table(rows=1, cols=1).cell(0, 0).text = "签名页"
+    stream = BytesIO()
+    document.save(stream)
+    [page] = read(stream, "混排.docx")
+    assert page.text == "提交报告 | 甲\t乙\n丙 | 另附 / 签名页"
+
+
 def test_word_preserves_paragraphs_and_tables():
     document = Document()
     document.add_heading("交付要求", level=1)
@@ -37,6 +85,38 @@ def test_word_preserves_paragraphs_and_tables():
     table_page = next(page for page in pages if "提交答辩稿" in page.text)
     assert "表格" in table_page.location
     assert "12月3日 18:00" in table_page.text
+
+
+def test_pdf_reconnects_wrapped_prose_without_erasing_list_boundaries():
+    from apps.deskpet.backend.notice_documents import _join_pdf_prose
+
+    text = ("出游前的通知\n明天傍晚六点我下课，出教室就\n"
+            "会把名单发给老师。你把紧急联系\n人补好后私发给我。\n1. 提交报告\n2. 提交照片")
+    assert _join_pdf_prose(text) == (
+        "出游前的通知\n明天傍晚六点我下课，出教室就会把名单发给老师。"
+        "你把紧急联系人补好后私发给我。\n1. 提交报告\n2. 提交照片"
+    )
+
+
+def test_pdf_ocr_deduplicates_prose_with_different_wrapping_without_losing_image_actions():
+    from apps.deskpet.backend.notice_documents import _additional_text
+
+    text = "你把紧急联系\n人补全。线下截止2027-01-10 18:00。"
+    lines = ("你把紧急联系人", "补全。请购买车票。", "线下截止2027-01-11 18:00。")
+    assert _additional_text(text, lines) == "请购买车票。\n线下截止2027-01-11 18:00。"
+
+
+def test_pdf_keeps_unbulleted_actions_with_separate_deadlines_on_separate_lines():
+    from apps.deskpet.backend.notice_documents import _join_pdf_prose
+
+    text = "请提交阶段总结，格式为PDF，截止2027年1月5日18:00\n请上传预算审批表，截止2027年1月6日20:00"
+    assert _join_pdf_prose(text) == text
+
+
+def test_pdf_does_not_discard_ocr_instruction_inside_negative_selectable_sentence():
+    from apps.deskpet.backend.notice_documents import _additional_text
+
+    assert _additional_text("旧版安排：不要上传身份证照片。", ["上传身份证照片。"]) == "上传身份证照片。"
 
 
 def test_word_recognizes_an_image_inside_a_table():

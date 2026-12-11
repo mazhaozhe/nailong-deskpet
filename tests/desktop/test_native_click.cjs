@@ -133,15 +133,35 @@ test('lift: 松手发 end，且这一下不再当单击开面板', async () => {
   assert.equal(state.opened(), 0, '被提起来再松手不该算单击');
 });
 
-test('lift: 朝下 / 横向拖动不触发 lift（方向判据）', async () => {
+test('拖拽按最近的有效位移判断方向，未经过起点也能掉头，微小抖动不换向', async () => {
   const state = setup();
   state.down();
-  state.windowMove(20, 60);          // 往下 dy = +30
-  state.windowMove(80, 30);          // 往右
-  state.move(200, 100);              // 光标右移
+  state.windowMove(21, 33);
+  state.windowMove(20, 60);
+  state.windowMove(80, 60);
+  state.windowMove(78, 59);
+  state.windowMove(71, 60);
+  state.windowMove(71, 57);
+  state.windowMove(71, 54);
   state.hooks.get(0x0232)();
   await flush();
-  assert.deepEqual(state.lifts(), [], '非朝上位移不许发 lift');
+  assert.deepEqual(state.lifts().map(({ phase, dx, dy }) => [phase, dx, dy]), [
+    ['begin', 0, 30], ['move', 60, 0], ['move', -9, 0], ['move', 0, -6], ['end', 0, 0]
+  ]);
+  assert.equal(state.opened(), 0);
+});
+
+test('光标在固定窗口内移动不播放拖拽动作，横拖取消只落地一次', () => {
+  const state = setup();
+  state.down();
+  state.move(180, 101);
+  state.hooks.get(0x0232)();
+  assert.deepEqual(state.lifts(), []);
+  state.down();
+  state.windowMove(5, 30);
+  state.events.get('blur')();
+  state.hooks.get(0x0232)();
+  assert.deepEqual(state.lifts().map(item => item.phase), ['begin', 'end']);
 });
 
 test('lift: 快速甩出窗口（blur/hide）必须补发 end，不把渲染层留在 lifted', async () => {

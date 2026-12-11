@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
 
 const appSource = fs.readFileSync(
   path.resolve(__dirname, '../../apps/deskpet/desktop/renderer/app.js'), 'utf8'
@@ -12,7 +13,7 @@ function documentRenderer(fetch, document) {
   const window = {};
   vm.runInNewContext(appSource.replace(/const app = new DeskpetApp\(\);\r?\n  app\.init\(\);/,
     'Object.assign(window, { Api, DeskpetApp, todoTiming, noticeActionTitle });'),
-    { window, document, fetch, URLSearchParams, TextDecoderStream });
+    { window, document, fetch, URLSearchParams, TextDecoderStream, crypto: webcrypto });
   return window;
 }
 
@@ -20,6 +21,229 @@ function documentApi(fetch) {
   const window = documentRenderer(fetch);
   return Object.assign(Object.create(window.Api.prototype), { uid: 'local-user' });
 }
+
+test('删除落库后先刷新可能已扣分的亲密度，再决定表现档位', async () => {
+  const handlers = {};
+  const { DeskpetApp } = documentRenderer(undefined, { createElement: () => ({
+    setAttribute() {}, append() {}, focus() {}, addEventListener(_, fn) { handlers[this.className] = fn; }
+  }) });
+  const played = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    growth: { intimacy: 100 }, api: { async delete() {} },
+    async loadGrowth() { this.growth = { intimacy: 99.5 }; }, async loadTodos() {},
+    director: { playFeedback(id, score) { played.push([id, score]); } }
+  });
+  app.todoActions({}, { id: 'item', status: 'done' });
+  await handlers['todo-delete']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(played, [['delete',99.5]]);
+});
+
+test('补一条只在写入成功后反馈，提醒命令独立播放，不新增待办', async () => {
+  const controls = { '#todoTitle': { value: '核对' }, '#todoDeadline': { value: '' }, '#todoGap': { value: '' } };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: s => controls[s] });
+  const played = [];
+  let requests = 0;
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    growth: { intimacy: 90 },
+    director: { playFeedback(id, score) { played.push([id, score]); } },
+    api: { async post() { if (++requests === 1) throw Error('offline'); } },
+    loadGrowth() {}, loadTodos() {}
+  });
+  await assert.rejects(app.addTodo(), /offline/);
+  assert.deepEqual(played, []);
+  await app.addTodo();
+  app.onShellCommand({ type: 'due-reminder' });
+  assert.deepEqual(played, [['note',90], ['alarm',90]]);
+  assert.equal(requests, 2);
+});
+
+test('本地拆解服务异常时保留原文，页面不把聊天片段冒充待办', async () => {
+  const controls = { '#noticeText': { value: '旧照片。无须回复。' }, '#parseStatus': {} };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: (selector) => controls[selector] });
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    machine: { state: 'notice', transition() {} },
+    api: { async post() { throw new Error('连接中断'); } },
+    showView() {}, setBubble() {}, renderTodoStrip() {}, renderChecklist() {},
+    setNoticeBusy(value) { this.noticeBusy = value; }
+  });
+  await app.parseNotice();
+  assert.equal(app.checklist.length, 0);
+  assert.equal(controls['#noticeText'].value, '旧照片。无须回复。');
+  assert.match(controls['#parseStatus'].textContent, /拆解失败.*原文/s);
+  assert.equal(app.noticeBusy, false);
+});
+
+test('中文输入法选词时不发送聊天，完成输入后回车发送', () => {
+  const input = Object.assign(new EventTarget(), { value: '提交报告' });
+  const send = new EventTarget();
+  const controls = { '#chatInput': input, '#chatSend': send };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: (selector) => controls[selector] });
+  let sent = 0;
+  const app = Object.assign(Object.create(DeskpetApp.prototype), { sendChat: () => { sent += 1; } });
+  app.bindChat();
+  const enter = (isComposing, keyCode) => input.dispatchEvent(Object.assign(
+    new Event('keydown', { cancelable: true }), { key: 'Enter', isComposing, keyCode }
+  ));
+  assert.equal(enter(true, 13), true);
+  assert.equal(enter(false, 229), true);
+  assert.equal(sent, 0);
+  assert.equal(enter(false, 13), false);
+  assert.equal(sent, 1);
+});
+
+test('规则回复的原因单独展示，不混入下一轮对话', () => {
+  const log = { append(item) { this.item = item; } };
+  const { DeskpetApp } = documentRenderer(undefined, {
+    querySelector: () => log,
+    createElement: () => ({ children: [], append(item) { this.children.push(item); } })
+  });
+  const app = Object.assign(Object.create(DeskpetApp.prototype), { chatTurns: [] });
+  app.finishChatTurn({ text: '好累' }, '歇一会儿吧。', '模型开关=关');
+  const [reply, status] = log.item.children;
+  assert.equal(reply.textContent, '歇一会儿吧。');
+  assert.ok(status?.title.includes('模型开关=关'));
+  assert.equal(app.chatTurns[1].content, reply.textContent);
+});
+
+test('Agent 无法连接时仍能展示本地安慰和独立的降级原因', async () => {
+  const input = { value: '今天有点难过', focus() {} };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+  const bubbles = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    agentMode: true, chatTurns: [], chatSession: 'agent',
+    api: { async post() {
+      return { status: 'degraded', source: 'rule', reply: '我听着呢。', mood: 'concerned', degrade_reason: '缺少 Key' };
+    } },
+    setChatPinned() {}, updateChatSend() {}, appendChat(...args) { bubbles.push(args); },
+    renderGrowth() {}, showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {},
+    director: { play() {} }, resolveApprovals: async result => result
+  });
+  await app.sendChat();
+  assert.deepEqual(bubbles.at(-1), ['pet', '我听着呢。', '缺少 Key']);
+  assert.equal(app.chatTurns.at(-1).content, '我听着呢。');
+});
+
+test('聊天重试沿用请求编号，历史只包含已完成的问答', async () => {
+  const input = { value: '我刚下课', focus() {} };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+  const sent = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    chatTurns: [], chatSession: 'session',
+    api: { async post(path, payload) {
+      sent.push(payload);
+      if (sent.length === 1) throw Error('断开');
+      return { data: { reply: '辛苦啦' } };
+    } },
+    setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {}, feedback() {},
+    showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {}
+  });
+  await app.sendChat();
+  await app.sendChat();
+  input.value = '刚才说了啥';
+  await app.sendChat();
+  assert.equal(sent[0].request_id, sent[1].request_id);
+  assert.deepEqual(sent.map(turn => Array.from(turn.history, item => item.content)),
+    [[], [], ['我刚下课', '辛苦啦']]);
+});
+
+test('长消息和 Agent 回答不会令下一轮普通聊天的历史超过接口上限', async () => {
+  const input = { value: '星'.repeat(450), focus() {} };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+  const sent = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    agentMode: true, chatTurns: [], chatSession: 'session',
+    api: { async post(path, payload) {
+      sent.push(payload);
+      return { status: 'ok', reply: '🌟'.repeat(500), data: { reply: '好的' } };
+    } },
+    setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {}, feedback() {},
+    showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {},
+    resolveApprovals: async result => result
+  });
+  await app.sendChat();
+  app.agentMode = false;
+  input.value = '继续';
+  await app.sendChat();
+  assert.equal(sent[0].message.length, 450);
+  assert.ok(sent[1].history.every(t => Array.from(t.content).length <= 400));
+});
+
+for (const [mode, route] of [['普通', '/chat'], ['Agent', '/agent/chat']]) {
+  test(`${mode}聊天连续触发发送时只发出一次请求`, async () => {
+    const input = { value: '帮我回顾今天的待办', focus() {} };
+    const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+    const sent = [];
+    let finish;
+    const response = new Promise((resolve) => { finish = resolve; });
+    const app = Object.assign(Object.create(DeskpetApp.prototype), {
+      agentMode: route !== '/chat', chatTurns: [], chatSession: 'test-session',
+      api: { post(path, payload) { sent.push([path, payload.message]); return response; } },
+      setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {},
+      showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {},
+      resolveApprovals: async (result) => result
+    });
+    const first = app.sendChat();
+    const second = app.sendChat();
+    assert.deepEqual(sent, [[route, '帮我回顾今天的待办']]);
+    finish({ status: 'ok', data: { reply: '还有两项待办' }, reply: '还有两项待办' });
+    await Promise.all([first, second]);
+    assert.equal(app.chatBusy, false);
+  });
+}
+
+test('确认失败保留通知和原确认编号，保存成功后即使刷新失败也清空通知', async () => {
+  const controls = {
+    '#confirmChecklist': { disabled: false },
+    '#noticeText': { value: '原通知' },
+    '#noticeFile': { value: 'notice.pdf' },
+    '#noticeFileName': { textContent: 'notice.pdf' },
+    '#removeNoticeFile': { hidden: false },
+    '#parseStatus': { textContent: '拆解完成' }
+  };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: (selector) => controls[selector] });
+  const posts = [];
+  const messages = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    noticeFile: new File(['notice'], 'notice.pdf'),
+    checklist: [
+      { text: '上传签字版报告', category: 'deliverable', deadline_hint: '2027-01-05T20:00:00+08:00' },
+      { text: '备份数据', category: 'other', time_hint: '1 月 6 日下午' }
+    ],
+    api: { async post(url, payload) {
+      assert.equal(url, '/notice/confirm');
+      posts.push(payload);
+      if (posts.length === 1) throw new Error('连接中断');
+    } },
+    machine: { state: 'notice' },
+    async loadTodos() { throw new Error('刷新失败'); },
+    loadGrowth() {}, renderChecklist() {}, updateBubbleSummary() {},
+    toast(message) { messages.push(message); },
+    setNoticeBusy(busy) { this.noticeBusy = busy; }
+  });
+  await app.confirmChecklist();
+  assert.equal(app.checklist.length, 2);
+  assert.equal(controls['#noticeText'].value, '原通知');
+  assert.equal(controls['#noticeFile'].value, 'notice.pdf');
+  assert.match(messages[0], /可重试/);
+  await app.confirmChecklist();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0], posts[1]);
+  assert.ok(posts[0].confirmation_id);
+  assert.equal(posts[0].deadline_override, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(posts[0].items)), [
+    { text: '上传签字版报告', category: 'deliverable', deadline_hint: '2027-01-05T20:00:00+08:00', time_hint: null },
+    { text: '备份数据', category: 'other', deadline_hint: null, time_hint: '1 月 6 日下午' }
+  ]);
+  assert.equal(app.checklist.length, 0);
+  assert.equal(app.checklistConfirmation, null);
+  assert.equal(app.noticeFile, null);
+  assert.equal(controls['#noticeText'].value, '');
+  assert.equal(controls['#noticeFile'].value, '');
+  assert.equal(controls['#noticeFileName'].textContent, '');
+  assert.equal(controls['#parseStatus'].textContent, '');
+  assert.match(messages[1], /已保存.*刷新失败/);
+});
 
 test('通知的文件选择器同时开放照片和原有文档格式', () => {
   const page = fs.readFileSync(path.resolve(__dirname, '../../apps/deskpet/desktop/renderer/index.html'), 'utf8');
@@ -95,8 +319,11 @@ test('待办时间区分明确截止、日期安排和旧版标题中的日期',
   const { todoTiming } = documentRenderer();
   assert.match(todoTiming({ deadline: '2026-12-11T16:00:00+08:00' }), /^截止 · /);
   assert.equal(todoTiming({ time_hint: '2026-12-16 之前' }), '时间安排 · 2026-12-16 之前');
-  assert.equal(todoTiming({ source: 'notice', title: '到车站乘车（2026-12-17）' }), '时间安排 · 2026-12-17');
-  assert.equal(todoTiming({ source: 'notice', title: '留登记单（本周五（2026-12-11）下午四点前留在前台）' }),
+  const oldTravelTitle = '到车站乘车（2026-12-17）';
+  assert.equal(todoTiming({ source: 'notice', title: oldTravelTitle, gap: oldTravelTitle }), '时间安排 · 2026-12-17');
+  assert.equal(todoTiming({ source: 'notice', title: oldTravelTitle, gap: '' }), '无截止时间');
+  const oldHandoffTitle = '留登记单（本周五（2026-12-11）下午四点前留在前台）';
+  assert.equal(todoTiming({ source: 'notice', title: oldHandoffTitle, gap: oldHandoffTitle }),
     '时间安排 · 2026-12-11 下午四点前');
   assert.equal(todoTiming({ source: 'manual', title: '整理存档' }), '无截止时间');
 });

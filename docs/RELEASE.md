@@ -34,7 +34,7 @@ Windows x64 安装包默认生成在 `apps/deskpet/desktop/dist/Nailong-Deskpet-
 - 图像许可证：[Creative Commons Attribution 4.0 International（CC BY 4.0）](https://creativecommons.org/licenses/by/4.0/)。
 - 随包授权文件：`apps/deskpet/desktop/assets/nailong/ASSET-LICENSE.md`。
 
-本项目使用 74 张 RGBA PNG、13 组 `manifest.json` 动作表及上述授权文件。`meta.totalFrames=83` 是动作帧引用次数，74 是唯一 PNG 文件数。上游已完成切分、裁切、地面线对齐与动作编排；本项目未改帧、未补帧、未调色、未修改任何像素，只新增本地序列帧播放和交互代码。「奶龙」原型的形象权、商标权或其他第三方权利不在上游授权保证范围内，本项目不宣称该形象为原创。相同署名同时放在根目录 `README.md` 与应用内「关于」。
+项目保留 74 张基础 PNG 和 13 组原有动作。当前源码另依据原图绘制 18 组三档互动（216 帧）和独立的喝奶茶待机动作（8 帧），随 `assets/nailong/clips/` 打包。既有发布包的内容以各自版本为准。「奶龙」原型的形象权、商标权或其他第三方权利不在上游授权保证范围内，本项目不宣称该形象为原创。相同署名同时放在根目录 `README.md` 与应用内「关于」。
 
 ## 第三方代码授权
 

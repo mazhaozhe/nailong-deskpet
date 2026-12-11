@@ -443,10 +443,15 @@ async function checkDueNotifications() {
   try {
     const result = await apiRequest('GET', '/api/catchup');
     const items = [...(result.data.overdue || []), ...(result.data.due_soon || [])];
+    let hasNewReminder = false;
     for (const todo of items) {
       if (notifiedTodos.has(todo.id)) continue;
       notifiedTodos.add(todo.id);
+      hasNewReminder = true;
       notify('奶龙提醒：还差一步', `${todo.title}${todo.gap ? ` · 还差 ${todo.gap}` : ''}`);
+    }
+    if (hasNewReminder && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('pet:command', { type: 'due-reminder' });
     }
   } catch {}
 }

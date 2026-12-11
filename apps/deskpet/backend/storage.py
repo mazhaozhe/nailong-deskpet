@@ -202,7 +202,7 @@ def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
                 return existing
 
         created = [
-            _insert_todo(conn, user_id, title=title, deadline=deadline, gap=title, source="notice", time_hint=time_hint)
+            _insert_todo(conn, user_id, title=title, deadline=deadline, gap="", source="notice", time_hint=time_hint)
             for title, deadline, time_hint in items
         ]
         if confirmation_id is not None:
@@ -236,6 +236,34 @@ def _insert_todo(conn: sqlite3.Connection, user_id: str, *,
     return stored
 
 
+def chat_profile(conn: sqlite3.Connection, user_id: str) -> tuple[int, float]:
+    """聊天仅需天数和当前分数，无需计算全部逾期门槛、解锁记录和动效。"""
+    first_seen = get_first_seen(conn, user_id)
+    state = intimacy.state_for(conn, user_id)
+    if first_seen is None or state is None:
+        growth = get_growth(conn, user_id)
+        return growth.days_known, growth.intimacy
+    return clock.known_days(first_seen, clock.real_now()), state["score"] / intimacy.UNIT
+
+
+def pending_summary(conn: sqlite3.Connection, user_id: str, limit: int) -> tuple[int, list[str], tuple[str, datetime] | None]:
+    """一次只读查询，按创建顺序取标题，跨时区比较实际截止时刻。"""
+    rows = conn.execute(
+        "SELECT title, deadline FROM todos WHERE user_id=? AND status=? ORDER BY created_at, rowid",
+        (user_id, TodoStatus.PENDING.value))
+    titles = []
+    nearest = None
+    count = 0
+    for count, (title, deadline) in enumerate(rows, 1):
+        if count <= limit:
+            titles.append(title)
+        if deadline:
+            stamp = intimacy.aware(deadline)
+            if nearest is None or stamp < nearest[1]:
+                nearest = (title, stamp)
+    return count, titles, nearest
+
+
 def list_todos(conn: sqlite3.Connection, user_id: str) -> list[TodoItem]:
     rows = conn.execute(
         "SELECT * FROM todos WHERE user_id=? ORDER BY created_at", (user_id,))
@@ -267,6 +295,12 @@ def update_todo(conn: sqlite3.Connection, user_id: str, todo_id: str,
         if "deadline" in fields:
             deadline = fields["deadline"]
             values["deadline"] = clock.to_iso(deadline) if deadline is not None else None
+        if "time_hint" in fields:
+            values["time_hint"] = fields["time_hint"]
+        if values.get("title") is not None and "gap" not in values and (
+            existing.source == "notice" and existing.gap == existing.title
+        ):
+            values["gap"] = ""
         new_status = fields.get("status")
         completed = new_status == TodoStatus.DONE and existing.status != TodoStatus.DONE
         if new_status is not None:

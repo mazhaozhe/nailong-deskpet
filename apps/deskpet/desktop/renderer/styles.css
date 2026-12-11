@@ -35,6 +35,7 @@ body.desktop .pet-canvas {
 .chat-msg p{margin:0;font-size:10.5px;font-weight:500;line-height:1.55;overflow-wrap:anywhere;white-space:pre-wrap}
 .chat-msg.user{align-self:flex-end;background:rgba(223,143,53,.13);border-color:rgba(223,143,53,.3)}
 .chat-msg.pet{align-self:flex-start}
+.chat-msg small{display:block;margin-top:2px;font-size:10px;color:var(--muted);cursor:help}
 .chat-compose{display:flex;gap:5px;margin-top:9px}
 .chat-compose input{flex:1;min-width:0;height:30px;padding:4px 9px;font-size:11px}
 .chat-send{flex:none;padding:0 11px;border:1px solid var(--accent);border-radius:9px;background:var(--accent);color:#fff;font-size:10px}
@@ -70,6 +71,11 @@ body.desktop .pet-canvas {
 .pet-scene[data-pose="pose-lifted"] .pet-canvas{
   transform:translateY(-18px) rotate(-6deg) scale(1.04,1.07);
   filter:drop-shadow(0 22px 12px rgba(55,42,20,.22));
+  cursor:grabbing;
+}
+.pet-scene[data-pose="pose-lowered"] .pet-canvas{
+  transform:translateY(3px) scale(1.04,.92);
+  filter:drop-shadow(0 5px 5px rgba(55,42,20,.2));
   cursor:grabbing;
 }
 /* 落地：短促回弹，落地那一下能看出来「放下去了」 */
@@ -153,9 +159,8 @@ body.desktop .pet-canvas {
 .growth-receipt ul{margin:6px 0 0;padding-left:15px;max-height:90px;overflow:auto;line-height:1.6}
 .growth-actions{display:grid;gap:5px;margin:0;padding:0;list-style:none}
 .growth-actions li{display:flex;align-items:center;justify-content:space-between;gap:7px}
-.growth-actions button,.todo-item .todo-companion{padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:var(--paper-soft);color:var(--accent-dark);font-size:10px}
+.growth-actions button{padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:var(--paper-soft);color:var(--accent-dark);font-size:10px}
 .growth-actions span{color:var(--muted);font-size:10px}
-.todo-item .todo-companion{margin-top:6px}
 .anniversary-card{display:grid;gap:5px;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--paper-soft);color:var(--accent-dark)}
 .anniversary-card span,.anniversary-card time{color:var(--muted);font-size:10px}
 .anniversary-card strong{font-size:14px}
@@ -181,10 +186,25 @@ body.desktop .pet-canvas {
   .pet-scene:has(.panel:not([hidden])) .interaction-confetti{right:78px;bottom:89px}
 }
 @media(prefers-reduced-motion:reduce){.interaction-confetti{display:none}}
-.todo-item .qa-toggle{padding:2px 7px;border:1px solid var(--line);border-radius:8px;background:var(--paper-soft);color:var(--accent-dark);font-size:9px}
-.todo-item .qa-toggle:hover{border-color:var(--accent);color:var(--accent-dark)}
+.check-card{grid-template-columns:minmax(0,1fr) auto;align-items:start}
+.todo-item{grid-template-columns:20px minmax(0,1fr) auto}
+.todo-item strong,.check-card p{overflow-wrap:anywhere;white-space:pre-wrap}
+.todo-actions summary,.check-edit summary{width:max-content;cursor:pointer;color:var(--accent-dark);font-size:11px;padding:3px 4px}
+.todo-actions summary:focus-visible,.check-edit summary:focus-visible{outline:2px solid var(--accent);border-radius:6px}
+.todo-actions div{display:grid;margin-top:3px;padding:2px;border:1px solid var(--line);border-radius:8px;background:var(--paper-soft)}
+.todo-item .todo-actions button{padding:5px 6px;border-radius:5px;color:var(--ink);font-size:11px;text-align:left;white-space:nowrap}
+.todo-item .todo-actions button:hover{background:var(--paper)}
+.todo-item .todo-actions .todo-delete{color:var(--danger)}
+.check-edit{margin-top:5px}
+.check-delete{padding:3px 5px;font-size:11px;white-space:nowrap}
+.task-editor{padding:9px 3px 8px 27px}
+.task-fields{display:grid;gap:7px;margin:5px 0 0;padding:0;min-width:0;border:0}
+.task-fields label{display:grid;gap:3px;color:var(--muted);font-size:11px}
+.task-fields textarea{min-height:54px;padding:6px 8px}
+.check-card .task-fields input{width:100%;height:34px;margin:0}
+.task-editor .status-text:empty{display:none}
 /* 展开问答时，行与问答区之间只留一条分隔线，不叠双线 */
-.todo-item:has(+ .todo-qa){border-bottom-color:transparent}
+.todo-item:has(+ :is(.todo-qa,.task-editor)){border-bottom-color:transparent}
 
 /* 问答区：左侧缩进对齐待办正文 */
 .todo-qa{

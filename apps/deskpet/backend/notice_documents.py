@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import re
 import unicodedata
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
@@ -23,12 +27,17 @@ from docx.text.paragraph import Paragraph
 from lxml.etree import XMLSyntaxError
 from PIL import Image, ImageOps
 
+from apps.deskpet.backend.notice_actions import is_timing_line
+
 logger = logging.getLogger(__name__)
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".txt"}) | _IMAGE_SUFFIXES
 UNSUPPORTED_NOTICE_FILE = "仅支持 PDF、DOCX、TXT、PNG、JPG 和 JPEG 文件。"
 _MAX_IMAGE_SIDE = 2000
 _MAX_IMAGE_PIXELS = 25_000_000
+_OCR_CACHE_LIMIT = 16
+_DEADLINE_HEADERS = {"截止", "截止日期", "截止时间", "提交截止", "提交截止时间", "deadline", "due date"}
+_ACTION_HEADERS = {"事项", "待办", "任务", "交付事项", "提交事项", "交付物", "action", "task", "deliverable"}
 _PDFIUM_LOCK = Lock()  # PDFium calls cannot run concurrently, even on separate files.
 _OCR_LOCK = Lock()  # RapidOCR keeps mutable parameters on the shared engine.
 
@@ -43,6 +52,7 @@ class DocumentPage:
     text: str
     ocr_text: str = ""
     warnings: tuple[str, ...] = ()
+    timing_for: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -55,7 +65,7 @@ def _local_ocr():
         "Det.model_path": str(models / "PP-OCRv6_det_small.onnx"),
         "Cls.model_path": str(models / "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
         "Rec.model_path": str(models / "PP-OCRv6_rec_small.onnx"),
-        "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+        "EngineConfig.onnxruntime.intra_op_num_threads": max(1, min(6, (os.cpu_count() or 4) // 2)),
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         "Global.log_level": "warning",
     })
@@ -64,11 +74,16 @@ def _local_ocr():
 class _DocumentOcr:
     def __init__(self):
         self.unavailable = False
+        self.results: OrderedDict[tuple[str, tuple[int, int], bytes], tuple[str, ...]] = OrderedDict()
 
     def recognize(self, image: Image.Image) -> tuple[tuple[str, ...], str]:
         unavailable_warning = "本地 OCR 无法启动，图片文字可能缺失。"
         if self.unavailable:
             return (), unavailable_warning
+        key = (image.mode, image.size, sha256(image.tobytes()).digest())
+        if key in self.results:
+            self.results.move_to_end(key)
+            return self.results[key], ""
         with _OCR_LOCK:
             try:
                 engine = _local_ocr()
@@ -77,26 +92,98 @@ class _DocumentOcr:
                 logger.exception("Unable to initialize local notice OCR")
                 return (), unavailable_warning
             try:
-                lines = engine(image).txts or ()
-                return tuple(lines), ""
+                result = engine(image)
+                lines = _merge_wrapped_ocr_lines(tuple(result.txts or ()), result.boxes)
             except Exception:
                 logger.exception("Local notice OCR failed on an image")
                 return (), "图片识别失败，图片文字可能缺失。"
+        self.results[key] = lines
+        if len(self.results) > _OCR_CACHE_LIMIT:
+            self.results.popitem(last=False)
+        return lines, ""
+
+
+def _merge_wrapped_ocr_lines(lines, boxes) -> tuple[str, ...]:
+    """Reassemble tightly spaced, aligned lines when the preceding line fills the text width."""
+    if boxes is None or len(lines) != len(boxes) or len(lines) < 2:
+        return lines
+    bounds = []
+    for box in boxes:
+        xs, ys = zip(*box)
+        bounds.append((min(xs), min(ys), max(xs), max(ys)))
+    right_edge = max(right for _, _, right, _ in bounds)
+    merged = [lines[0]]
+    for index in range(1, len(lines)):
+        previous = lines[index - 1].rstrip()
+        current = lines[index].lstrip()
+        left, top, right, bottom = bounds[index - 1]
+        next_left, next_top, _, next_bottom = bounds[index]
+        height = bottom - top
+        continuation = (
+            len(previous) >= 2 and current and not previous.endswith(tuple("。！？!?；;."))
+            and not re.match(r"(?:[•●▪]|\d+[、.)]|[一二三四五六七八九十]+、)", current)
+            and right_edge - right <= height and abs(left - next_left) <= height * 0.5
+            and 0 <= next_top - bottom <= height * 0.65
+            and height * 0.75 <= next_bottom - next_top <= height * 1.35
+        )
+        if continuation:
+            end_word = re.search(r"[A-Za-z0-9]+$", previous)
+            start_word = re.match(r"[A-Za-z0-9]+", current)
+            separator = ""
+            if end_word and start_word:
+                combined = (end_word[0] + start_word[0]).upper()
+                if combined not in {"PDF", "DOCX", "PPTX", "XLSX"}:
+                    separator = " "
+            merged[-1] = merged[-1].rstrip() + separator + current
+        else:
+            merged.append(lines[index])
+    return tuple(merged)
 
 
 def _normalized_line(line: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", line).casefold().split())
 
 
+_PROSE_PUNCTUATION = re.compile(r"[，、。；！？]|[,;]")
+_LIST_LINE = re.compile(r"^\s*(?:[-•▪]|[（(]?[一二三四五六七八九十0-9]{1,3}[、.)）])")
+_REQUEST_LINE = re.compile(r"^(?:请|麻烦|务必|记得|必须|须)")
+_SENTENCE_END = re.compile(r"(?<=[。！？；!?;])")
+
+
+def _join_pdf_prose(text: str) -> str:
+    """Join likely PDF text-layer wraps without flattening headings or lists."""
+    lines = text.splitlines()
+    if not lines:
+        return text
+    width = max(len(line.strip()) for line in lines)
+    joined = [lines[0].strip()]
+    for before, after in zip(lines, lines[1:]):
+        before, after = before.strip(), after.strip()
+        if (after and len(before) >= max(10, width * 0.76) and _PROSE_PUNCTUATION.search(before)
+                and not before.endswith(tuple("。！？；.!?;：:"))
+                and not (_LIST_LINE.match(after) or _REQUEST_LINE.match(after))):
+            separator = " " if before[-1].isascii() and after[0].isascii() else ""
+            joined[-1] += separator + after
+        else:
+            joined.append(after)
+    return "\n".join(joined)
+
+
 def _additional_text(text: str, lines: Iterable[str]) -> str:
-    seen = {_normalized_line(line) for line in text.splitlines()}
+    seen = set()
+    selectable = {_normalized_line(part).replace(" ", "") for part in _SENTENCE_END.split(text)}
     additional = []
     for line in lines:
         key = _normalized_line(line)
-        if key not in seen and any(char.isalnum() for char in key):
+        if key in seen or not any(char.isalnum() for char in key):
+            continue
+        seen.add(key)
+        if _SENTENCE_END.search(line) or key.replace(" ", "") not in selectable:
             additional.append(line.strip())
-            seen.add(key)
-    return "\n".join(additional)
+    # OCR can wrap a sentence over several lines. Compare the full sentence so
+    # a shorter instruction cannot be mistaken for a longer one containing a negation.
+    return "".join(part for part in _SENTENCE_END.split("\n".join(additional))
+                   if _normalized_line(part).replace(" ", "") not in selectable).strip()
 
 
 def _pdf_page_content(pdf, index: int) -> tuple[str, Image.Image | None, list[str]]:
@@ -104,7 +191,7 @@ def _pdf_page_content(pdf, index: int) -> tuple[str, Image.Image | None, list[st
     with _PDFIUM_LOCK, closing(pdf[index]) as page:
         try:
             with closing(page.get_textpage()) as text_page:
-                text = text_page.get_text_bounded().replace("\r\n", "\n").strip()
+                text = _join_pdf_prose(text_page.get_text_bounded().replace("\r\n", "\n").strip())
         except pdfium.PdfiumError:
             text = ""
             warnings.append("读取 PDF 文本层失败。")
@@ -146,20 +233,67 @@ def _pdf_pages(pdf, total: int) -> Iterator[DocumentPage]:
         yield DocumentPage(location, text, ocr_text, tuple(warnings))
 
 
+_CELL_PROPERTIES, _PARAGRAPH, _RUN, _TEXT = map(qn, ("w:tcPr", "w:p", "w:r", "w:t"))
+
+
+def _cell_text(cell) -> str:
+    # Plain cells have one paragraph, one run and one text node. Let python-docx
+    # handle breaks, links, styled runs and nested tables in document order.
+    tc = cell._tc
+    if len(tc) == 2 and tc[0].tag == _CELL_PROPERTIES and tc[1].tag == _PARAGRAPH:
+        paragraph = tc[1]
+        if len(paragraph) == 1 and paragraph[0].tag == _RUN:
+            run = paragraph[0]
+            if len(run) == 1 and run[0].tag == _TEXT:
+                return (run[0].text or "").strip()
+    parts = (block.text if isinstance(block, Paragraph) else _table_text(block)
+             for block in cell.iter_inner_content())
+    return " / ".join(part.strip() for part in parts if part.strip())
+
+
 def _table_text(table: Table) -> str:
     rows = []
-    seen = set()
-    for row in table.rows:
-        cells = []
-        for cell in row.cells:
-            if cell._tc in seen:
+    seen = {}
+    deadline_columns = set()
+    action_columns = set()
+    action_rows = {}
+    for row_index, row in enumerate(table.rows):
+        cells = {}
+        continued_row = None
+        for column, cell in enumerate(row.cells, start=row.grid_cols_before):
+            tc = cell._tc
+            if tc in seen:
+                first_column, value = seen[tc]
+                if column != first_column:
+                    continue  # same horizontal span
+                if tc in action_rows:
+                    continued_row = action_rows[tc]
+                elif column in deadline_columns:
+                    cells[column] = value
                 continue
-            seen.add(cell._tc)
-            content = [block.text if isinstance(block, Paragraph) else _table_text(block)
-                       for block in cell.iter_inner_content()]
-            cells.append(" / ".join(text.strip() for text in content if text.strip()))
-        if any(cells):
-            rows.append(" | ".join(cells))
+            text = _cell_text(cell)
+            if row_index == 0:
+                header = _normalized_line(text).rstrip(":")
+                if header in _DEADLINE_HEADERS:
+                    deadline_columns.add(column)
+                elif header in _ACTION_HEADERS:
+                    action_columns.add(column)
+            elif text:
+                if column in deadline_columns:
+                    text = f"截止：{text}"
+                elif column in action_columns:
+                    action_rows[tc] = len(rows)
+            seen[tc] = column, text
+            cells[column] = text
+        if any(cells.values()):
+            # Rules expect the action first, even in a table sorted by owner or date.
+            fields = [value for col, value in cells.items() if col in action_columns]
+            fields.extend(value for col, value in cells.items() if col not in action_columns)
+            text = " | ".join(fields)
+            if continued_row is not None:
+                rows[continued_row] += f" | {text}"
+            else:
+                rows.append(text)
     return "\n".join(rows)
 
 
@@ -204,8 +338,10 @@ def _word_image_lines(block: Paragraph | Table, ocr: _DocumentOcr, warnings: lis
 def _word_pages(blocks: list[Paragraph | Table]) -> Iterator[DocumentPage]:
     ocr = _DocumentOcr()
     heading = ""
+    preceding = ""
     para_count = table_count = 0
     for block in blocks:
+        paragraph = False
         if isinstance(block, Table):
             table_count += 1
             location = f"表格 {table_count}"
@@ -216,11 +352,17 @@ def _word_pages(blocks: list[Paragraph | Table]) -> Iterator[DocumentPage]:
             text = block.text.strip()
             if text and block.style.style_id.startswith(("Heading", "Title")):
                 heading = " ".join(text.split())[:100]
+            else:
+                paragraph = bool(text)
         if heading:
             location = f"{heading} · {location}"
         warnings: list[str] = []
         ocr_text = _additional_text(text, _word_image_lines(block, ocr, warnings))
-        yield DocumentPage(location, text, ocr_text, tuple(dict.fromkeys(warnings)))
+        # Keep the original paragraph and its source for model review. Blank paragraphs,
+        # headings and tables end the preceding task's chain of timing corrections.
+        timing_for = preceding if paragraph and preceding and is_timing_line(text) else ""
+        preceding = timing_for or (location if paragraph else "")
+        yield DocumentPage(location, text, ocr_text, tuple(dict.fromkeys(warnings)), timing_for)
 
 
 def _plain_text(file: BinaryIO) -> str:
