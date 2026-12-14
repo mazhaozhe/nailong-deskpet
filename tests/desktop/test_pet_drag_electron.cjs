@@ -687,7 +687,8 @@ async function runDragWindowTest() {
           const cards = [...get('checklist').querySelectorAll('.check-card')];
           return {
             source: replies['/api/chat'].source,
-            chatMatches: !!reply.trim() && get('chatLog').lastElementChild.textContent === reply,
+            chatMatches: !!reply.trim() && get('chatLog').lastElementChild.querySelector('p')?.textContent === reply,
+            sourceMatches: get('chatLog').lastElementChild.querySelector('small')?.textContent === '本地回复',
             typing: !!document.querySelector('.chat-typing'),
             titles: cards.map(card => card.querySelector('p').textContent),
             cardsMatch: cards.length === items.length && items.every((item, i) =>
@@ -723,6 +724,7 @@ async function runDragWindowTest() {
     const results = await mainWindow.webContents.executeJavaScript('window.readTestResults()');
     assert.equal(results.source, 'rule');
     assert.equal(results.chatMatches, true);
+    assert.ok(results.sourceMatches);
     assert.equal(results.typing, false);
     assert.equal(results.cardsMatch, true);
     assert.equal(results.titles.length, 2);

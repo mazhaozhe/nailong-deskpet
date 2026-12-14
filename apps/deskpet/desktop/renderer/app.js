@@ -220,6 +220,7 @@
       this.todoCount = 0;
       this.todos = [];
       this.checklist = [];
+      this.noticeDigest = null;
       this.checklistConfirmation = null;
       this.checklistReady = false;
       this.noticeFile = null;
@@ -1393,16 +1394,25 @@
             status.textContent = `${label} · ${phase}${count}${location ? ` · ${location}` : ''}`;
           })
           : await this.api.post('/notice/parse', { notice_text: text, mode, use_v4_pro: false });
+        const bytes = file ? await file.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
+        const hash = await crypto.subtle.digest('SHA-256', bytes);
+        this.noticeDigest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
         this.checklist = result.data.items || [];
+        const retained = result.extraction_stats?.model_retained;
+        this.checklist.forEach((item, i) => {
+          item.origin = i < retained ? '模型提取' : result.mode === 'rules' ? '本地规则' : '规则补充';
+        });
         this.checklistReady = true;
         this.renderChecklist();
         this.renderTodoStrip(this.checklist.map((item) => item.text));
         if (this.machine.state === 'notice') this.machine.transition('checklist');
         const degraded = Boolean(result.degraded);
-        const outcome = { model: '模型抽取完成', rules: '本地规则完成', agent: 'Agent 复核完成' }[result.mode];
+        const stats = result.extraction_stats;
+        const outcome = stats?.model_retained === 0 && result.mode !== 'rules' ? '模型未保留事项' : { model: '模型抽取完成', rules: '本地规则完成', agent: 'Agent 复核完成' }[result.mode];
         const message = this.checklist.length ? `提取到 ${this.checklist.length} 项，请核对拆解结果` : '未提取到待办';
         status.textContent = [
           `${label} · ${outcome} · ${message}`,
+          stats?.model_retained != null && result.mode !== 'rules' && stats.rules_added > 0 ? '模型保留 ' + stats.model_retained + ' 项，规则补充 ' + stats.rules_added + ' 项' : '',
           result.degrade_reason, ...(result.warnings || [])
         ].filter(Boolean).join('\n');
         this.setBubble(this.checklist.length ? '这几件事请你过一眼。' : '这份通知里没有提取到待办。',
@@ -1418,6 +1428,7 @@
     }
 
     resetChecklist() {
+      this.noticeDigest = null;
       this.checklist = [];
       this.checklistConfirmation = null;
       this.checklistReady = false;
@@ -1452,6 +1463,7 @@
           remove.setAttribute('aria-label', `删除：${text.textContent}`);
           const deadline = toLocalInput(item.deadline_hint);
           timing.textContent = [
+            item.origin,
             deadline && `截止 · ${deadline.replace('T', ' ')}`,
             item.time_hint && `时间备注 · ${item.time_hint}`,
             item.needs_review ? '请核对原文' : ''
@@ -1527,13 +1539,24 @@
           deadline_hint: item.deadline_hint ?? null, time_hint: item.time_hint ?? null
         }));
         // 请求超时后仍可能已经落库，重试须回传同一份清单和确认编号。
-        this.checklistConfirmation = { confirmation_id: crypto.randomUUID(), items };
+        this.checklistConfirmation = { confirmation_id: crypto.randomUUID(), notice_digest: this.noticeDigest, items };
       }
       this.setNoticeBusy(true);
-      const count = this.checklistConfirmation.items.length;
+      let count = this.checklistConfirmation.items.length;
       let saved = false;
       try {
-        await this.api.post('/notice/confirm', this.checklistConfirmation);
+        let result = await this.api.post('/notice/confirm', this.checklistConfirmation);
+        if (result?.duplicates?.length) {
+          const titles = result.duplicates.map(t => t.title + ' ' + (t.deadline || t.time_hint || '无截止')).join('\n');
+          const create = window.confirm('已有相同待办或截止变更，原项不会被覆盖：\n' + titles + '\n仍要另建全部待办吗？');
+          if (!create && !window.confirm('跳过上述待办，仅加入其余新项吗？取消可返回编辑。')) {
+            this.checklistConfirmation = null;
+            return;
+          }
+          this.checklistConfirmation.duplicate_policy = create ? 'create' : 'skip';
+          result = await this.api.post('/notice/confirm', this.checklistConfirmation);
+        }
+        count = result?.created?.length ?? count;
         saved = true;
         this.clearNotice();
         await Promise.all([this.loadTodos(), this.loadGrowth()]);
