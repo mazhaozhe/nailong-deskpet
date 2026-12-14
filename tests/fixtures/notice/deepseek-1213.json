@@ -1,0 +1,201 @@
+{
+  "origin": "2026-12-13, synthetic inputs with selected DeepSeek response fields",
+  "records": [
+    {
+      "line": 11,
+      "source": "【你是云朵】\n松球：云朵，帮我把配音干声发来。\n月牙：松球，混音版请你发给我。\n星砂：云朵，能把片头曲单独发给我吗？",
+      "items": [
+        {
+          "text": "给松球发配音干声",
+          "deadline_hint": null,
+          "action_evidence": "云朵，帮我把配音干声发来",
+          "time_evidence": null
+        },
+        {
+          "text": "给月牙发混音版",
+          "deadline_hint": null,
+          "action_evidence": "混音版请你发给我",
+          "time_evidence": null
+        },
+        {
+          "text": "给星砂发单独的片头曲",
+          "deadline_hint": null,
+          "action_evidence": "能把片头曲单独发给我吗",
+          "time_evidence": null
+        }
+      ],
+      "batch": "blind-second"
+    },
+    {
+      "line": 34,
+      "source": "你要是拆开发现木章刻反了，就给店家发一张印迹照片。没刻反就别折腾了，退货的事我来谈。",
+      "items": [
+        {
+          "text": "拆开木章，确认印章是否刻反",
+          "deadline_hint": null,
+          "action_evidence": "你要是拆开发现木章刻反了",
+          "time_evidence": null
+        },
+        {
+          "text": "若木章刻反，就给店家发一张印迹照片",
+          "deadline_hint": null,
+          "action_evidence": "就给店家发一张印迹照片",
+          "time_evidence": null
+        }
+      ],
+      "batch": "blind-second"
+    },
+    {
+      "batch": "scope-retest",
+      "line": 3,
+      "source": "【你是云朵】\n松球：云朵，帮我把配音干声发来。\n月牙：松球，混音版请你发给我。\n星砂：云朵，能把片头曲单独发给我吗？",
+      "items": [
+        {
+          "text": "给松球发配音干声",
+          "deadline_hint": null,
+          "action_evidence": "云朵，帮我把配音干声发来",
+          "time_evidence": null
+        },
+        {
+          "text": "给星砂单独发片头曲",
+          "deadline_hint": null,
+          "action_evidence": "云朵，能把片头曲单独发给我吗？",
+          "time_evidence": null
+        }
+      ]
+    },
+    {
+      "line": 15,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "把收据交到财务台（时间照旧，2027年8月9日16点前）",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧"
+        },
+        {
+          "text": "把门票存根交到票务台，截止2027年8月10日11点",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台，但截止换到2027年8月10日11点",
+          "time_evidence": "存根仍交票务台，但截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "fresh-second"
+    },
+    {
+      "line": 11,
+      "source": "你先逐个检查展台上的插画框有没有掉漆。发现掉漆的话，把对应的框号报给美工组。",
+      "items": [
+        {
+          "text": "逐个检查展台上的插画框有没有掉漆",
+          "deadline_hint": null,
+          "action_evidence": "你先逐个检查展台上的插画框有没有掉漆",
+          "time_evidence": null
+        },
+        {
+          "text": "发现掉漆的插画框时，把对应的框号报给美工组",
+          "deadline_hint": null,
+          "action_evidence": "发现掉漆的话，把对应的框号报给美工组",
+          "time_evidence": null
+        }
+      ],
+      "batch": "fresh-second"
+    },
+    {
+      "line": 6,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "把收据交给财务台，时间照旧（2027年8月9日16点前）",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台……现在收据改交财务台，时间照旧"
+        },
+        {
+          "text": "把门票存根交给票务台，截止2027年8月10日11点",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台，但截止换到2027年8月10日11点",
+          "time_evidence": "存根仍交票务台，但截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "revised-final1"
+    },
+    {
+      "line": 7,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "把收据交到财务台（时间照旧）",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧"
+        },
+        {
+          "text": "把门票存根交到票务台",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台，但截止换到2027年8月10日11点",
+          "time_evidence": "存根仍交票务台，但截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "revised-final1"
+    },
+    {
+      "line": 15,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "把收据交给财务台（原交票务台，时间照旧）",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧"
+        },
+        {
+          "text": "把门票存根交给票务台",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台",
+          "time_evidence": "存根仍交票务台，但截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "fresh-third"
+    },
+    {
+      "line": 2,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "将收据交至财务台",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台"
+        },
+        {
+          "text": "将门票存根交至票务台",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台，但截止换到2027年8月10日11点",
+          "time_evidence": "截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "revised-dest1"
+    },
+    {
+      "line": 3,
+      "source": "有关门票存根和收据的交接，原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧；存根仍交票务台，但截止换到2027年8月10日11点。",
+      "items": [
+        {
+          "text": "把收据改交到财务台，截止时间照旧为8月9日16点前",
+          "deadline_hint": "2027-08-09T16:00:00+08:00",
+          "action_evidence": "现在收据改交财务台，时间照旧",
+          "time_evidence": "原先都定在2027年8月9日16点前交给票务台。现在收据改交财务台，时间照旧"
+        },
+        {
+          "text": "把门票存根仍交到票务台，截止改为8月10日11点",
+          "deadline_hint": "2027-08-10T11:00:00+08:00",
+          "action_evidence": "存根仍交票务台",
+          "time_evidence": "存根仍交票务台，但截止换到2027年8月10日11点"
+        }
+      ],
+      "batch": "revised-dest1"
+    }
+  ]
+}

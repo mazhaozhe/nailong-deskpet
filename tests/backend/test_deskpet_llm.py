@@ -570,7 +570,8 @@ def test_structured_call_falls_back_when_kw_unsupported():
 
 
 @pytest.mark.parametrize("second_finish", ["stop", "length", "invalid"])
-def test_document_model_retries_truncated_response_without_cache(env, monkeypatch, second_finish):
+@pytest.mark.parametrize("use_sqlite", [False, True])
+def test_document_model_retries_truncated_response_without_cache(env, monkeypatch, second_finish, use_sqlite, tmp_path):
     import asyncio
 
     import httpx
@@ -583,6 +584,18 @@ def test_document_model_retries_truncated_response_without_cache(env, monkeypatc
 
     _inject_key(monkeypatch)
     requests = []
+
+    cache = InMemoryCache()
+    if use_sqlite:
+        from langchain_core.globals import get_llm_cache, set_llm_cache
+        from infrastructure.cache import enable_llm_cache
+
+        previous = get_llm_cache()
+        try:
+            assert enable_llm_cache(tmp_path / "metering.sqlite")
+            cache = get_llm_cache()
+        finally:
+            set_llm_cache(previous)
 
     def respond(request):
         requests.append(json.loads(request.content))
@@ -605,7 +618,7 @@ def test_document_model_retries_truncated_response_without_cache(env, monkeypatc
             api = AsyncOpenAI(api_key=FAKE_KEY, base_url="https://example.invalid/v1", http_client=client)
             spec = ModelSpec(id="test", label="Test", provider="deepseek", model="deepseek-flash")
             model = _build_deepseek(spec, FAKE_KEY).model_copy(update={
-                "root_async_client": api, "async_client": api.chat.completions, "cache": InMemoryCache(),
+                "root_async_client": api, "async_client": api.chat.completions, "cache": cache,
             })
             monkeypatch.setattr(llm.gateway, "_ensure_model", lambda model_id: model)
             monkeypatch.setattr(llm.gateway, "_try_local_fallback", no_local_model)
@@ -620,124 +633,15 @@ def test_document_model_retries_truncated_response_without_cache(env, monkeypatc
     assert all(body["tools"][0]["function"]["name"] == "NoticeParseResult" for body in requests)
     if second_finish == "stop":
         assert result.data is not None and not result.degraded
+        if use_sqlite:
+            from apps.deskpet.backend import cost
+            billed = cost.today_calls()
+            assert billed == 2
+            repeated = asyncio.run(call())
+            assert repeated.data is not None
+            assert len(requests) == 2 and cost.today_calls() == billed
     else:
         assert result.data is None and "模型输出达到上限" in result.degrade_reason
-
-
-def test_recover_structure_from_trailing_brace():
-    """参数串尾部多一个 `}`：内容是对的，要救回来而不是重试降级。"""
-    from langchain_core.messages import AIMessage
-    from apps.deskpet.backend.llm import _recover_structure
-    from apps.deskpet.backend.models import NoticeParseResult
-
-    payload = {"items": [{"text": "交周报", "category": "deliverable",
-                          "matched": False}],
-               "deadline_hint": None, "summary": "例会"}
-    msg = AIMessage(content="", invalid_tool_calls=[{
-        "type": "invalid_tool_call", "id": "c1", "name": "NoticeParseResult",
-        "args": json.dumps(payload, ensure_ascii=False) + "}",
-        "error": "Extra data"}])
-    got = _recover_structure({"raw": msg}, NoticeParseResult)
-    assert got is not None and got.summary == "例会"
-
-
-def test_recover_structure_rejects_unrelated_json():
-    """字段名全对不上的 JSON 不许被收成「全默认值空对象」（伪装成功）。"""
-    from langchain_core.messages import AIMessage
-    from apps.deskpet.backend.llm import _recover_structure
-    from apps.deskpet.backend.models import ChatReply
-
-    msg = AIMessage(content='{"items": [], "summary": "x"}')
-    assert _recover_structure({"raw": msg}, ChatReply) is None
-
-
-def test_gateway_recovers_invalid_tool_call_without_retry(env, monkeypatch):
-    """parsed=None 但参数可救 → degraded=False、只调用 1 次（不重试不降级）。"""
-    from langchain_core.messages import AIMessage
-    from apps.deskpet.backend import llm
-
-    _inject_key(monkeypatch)
-    payload = {"items": [{"text": "交周报", "category": "deliverable",
-                          "matched": False}],
-               "deadline_hint": None, "summary": "例会"}
-    msg = AIMessage(content="", invalid_tool_calls=[{
-        "type": "invalid_tool_call", "id": "c1", "name": "NoticeParseResult",
-        "args": json.dumps(payload, ensure_ascii=False) + "}", "error": "Extra data"}])
-    model = FakeModel({"invalid_recoverable": msg,
-                       "usage": {"input_tokens": 10, "output_tokens": 10}})
-    _patch_model_layer(monkeypatch, {
-        llm.PRIMARY_ID: model, llm.MANUAL_ID: model,
-        llm.LOCAL_FALLBACK_ID: FakeModel({})})
-
-    r = _client().post("/api/notice/parse",
-                       json={"notice_text": "例会通知", "use_v4_pro": False})
-    body = r.json()
-    assert r.status_code == 200
-    assert body["degraded"] is False and body["degrade_reason"] == ""
-    assert body["data"]["summary"] == "例会"
-    assert model.calls == 1
-
-
-def test_gateway_sends_auto_tool_choice_end_to_end(env, monkeypatch):
-    """走 HTTP 也带着 tool_choice=auto（防止只在 helper 层对、调用点没接上）。"""
-    from apps.deskpet.backend import llm
-
-    _inject_key(monkeypatch)
-    model = FakeModel({"parsed_for": {"NoticeParseResult": _notice_parsed()}})
-    _patch_model_layer(monkeypatch, {
-        llm.PRIMARY_ID: model, llm.MANUAL_ID: model,
-        llm.LOCAL_FALLBACK_ID: FakeModel({})})
-    _client().post("/api/notice/parse",
-                   json={"notice_text": "例会通知", "use_v4_pro": False})
-    assert (model.last_kw or {}).get("tool_choice") == "auto"
-
-
-def test_classify_error_400_is_request_rejected():
-    """400 单列一类：不是 Key 问题也不是网络问题，别让用户在 Key 上瞎折腾。"""
-    from apps.deskpet.backend.llm import classify_error
-
-    kind, human = classify_error(RuntimeError(
-        "Error code: 400 - Thinking mode does not support this tool_choice"))
-    assert kind == "request_rejected"
-    assert "400" in human
-
-
-# ---------------------------------------------------------------------------
-# 真 Key 才暴露的两种形态（桩不校验请求/容忍畸形，桩测全绿也发现不了）
-# ---------------------------------------------------------------------------
-def test_structured_call_passes_auto_tool_choice():
-    """必须以 tool_choice="auto" 调用结构化输出。
-
-    DeepSeek 思考模式对「强制绑定某个函数」的 tool_choice 直接回
-    400「Thinking mode does not support this tool_choice」；LangChain 默认
-    正是发强制绑定形态。这条守住修复不被回退（真 Key 实测：改回默认即 400）。
-    """
-    from apps.deskpet.backend.llm import _structured_call
-    from apps.deskpet.backend.models import NoticeParseResult
-
-    class _Recorder:
-        def __init__(self):
-            self.kw = None
-
-        def with_structured_output(self, schema, include_raw=False, **kw):
-            self.kw = kw
-            return self
-
-    m = _Recorder()
-    _structured_call(m, NoticeParseResult, [])
-    assert m.kw.get("tool_choice") == "auto"
-
-
-def test_structured_call_falls_back_when_kw_unsupported():
-    """不认 tool_choice 关键字的模型包装不该因此报错（回退默认写法）。"""
-    from apps.deskpet.backend.llm import _structured_call
-    from apps.deskpet.backend.models import NoticeParseResult
-
-    class _Strict:
-        def with_structured_output(self, schema, include_raw=False):
-            return "ok"
-
-    assert _structured_call(_Strict(), NoticeParseResult, []) == "ok"
 
 
 def test_recover_structure_from_trailing_brace():
