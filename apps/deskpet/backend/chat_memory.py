@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from apps.deskpet.backend import clock, storage
@@ -53,6 +55,7 @@ class MemoryFacts:
     pending: list[str] = field(default_factory=list)
     nearest_deadline: str = ""
     pending_total: int = 0
+    pending_times: list[str] = field(default_factory=list)
 
     @property
     def pending_count(self) -> int:
@@ -62,13 +65,14 @@ class MemoryFacts:
 def collect_facts(conn, user_id: str) -> MemoryFacts:
     """读 growth / todos（全是只读查询，按 uid 隔离）。"""
     days, score = storage.chat_profile(conn, user_id)
-    total, titles, first = storage.pending_summary(conn, user_id, limit=6)
+    times = []
+    total, titles, first = storage.pending_summary(conn, user_id, limit=6, times=times)
 
     return MemoryFacts(
         days_known=days,
         intimacy=score,
         stage_cn=_STAGE_CN[clock.stage_for_days(days)],
-        pending=titles,
+        pending=titles, pending_times=times,
         pending_total=total,
         nearest_deadline=f"「{first[0]}」在 {clock.format_local_deadline(first[1])} 前" if first else "",
     )
@@ -108,10 +112,11 @@ def memory_summary(facts: MemoryFacts) -> str:
 class ChatSessionMemory:
     """最近 ≤6 轮的会话记忆。线程安全、有 TTL、永不落盘。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, timer: Callable[[], float] = time.monotonic) -> None:
+        self._timer = timer
         self._lock = threading.RLock()
         self._turns: dict[tuple[str, str], list[dict]] = {}
-        self._touched: dict[tuple[str, str], float] = {}
+        self._touched: OrderedDict[tuple[str, str], float] = OrderedDict()
 
     @staticmethod
     def _key(user_id: str, session_id: str) -> tuple[str, str]:
@@ -130,12 +135,15 @@ class ChatSessionMemory:
         kept.reverse()
         return kept
 
-    def _expire(self) -> None:
-        now = time.time()
-        for key, at in list(self._touched.items()):
-            if now - at > SESSION_TTL_SECONDS:
-                self._turns.pop(key, None)
-                self._touched.pop(key, None)
+    def _expire(self) -> float:
+        # Access under _lock. Writes move the key to the end in monotonic time order.
+        now = self._timer()
+        while self._touched:
+            if now - next(iter(self._touched.values())) <= SESSION_TTL_SECONDS:
+                break
+            key, _ = self._touched.popitem(last=False)
+            self._turns.pop(key, None)
+        return now
 
     def history(self, user_id: str, session_id: str) -> list[dict]:
         """取该会话最近几轮（返回副本，调用方改不到内部状态）。"""
@@ -149,7 +157,7 @@ class ChatSessionMemory:
         """该 session 没有记录时，用前端回传的 history 播种；有记录就完全忽略。"""
         key = self._key(user_id, session_id)
         with self._lock:
-            self._expire()
+            now = self._expire()
             if key in self._turns or not history:
                 return [dict(t) for t in self._turns.get(key, [])]
             seeded = self._trim([
@@ -157,21 +165,30 @@ class ChatSessionMemory:
                 for t in history if t.get("role") in ("user", "assistant")
             ])
             self._turns[key] = seeded
-            self._touched[key] = time.time()
+            self._touched[key] = now
             return [dict(t) for t in seeded]
 
     def append(self, user_id: str, session_id: str, role: str,
                content: str) -> None:
-        """记一轮（user / assistant 各调一次）。空内容不记。"""
-        text = str(content or "").strip()
-        if not text:
+        self._append(user_id, session_id, [(role, content)])
+
+    def append_exchange(self, user_id: str, session_id: str, message: str, reply: str) -> None:
+        """同一请求的问答在同一把锁内写入，防止并发回复交错。"""
+        self._append(user_id, session_id, [("user", message), ("assistant", reply)])
+
+    def _append(self, user_id: str, session_id: str, entries: list[tuple[str, str]]) -> None:
+        rows = [{"role": role, "content": text} for role, content in entries
+                if (text := str(content or "").strip())]
+        if not rows:
             return
         key = self._key(user_id, session_id)
         with self._lock:
+            now = self._expire()
             turns = self._turns.get(key, [])
-            turns.append({"role": role, "content": text})
+            turns.extend(rows)
             self._turns[key] = self._trim(turns)
-            self._touched[key] = time.time()
+            self._touched[key] = now
+            self._touched.move_to_end(key)
 
     def reset(self) -> None:
         """测试用：清空全部会话记忆。"""

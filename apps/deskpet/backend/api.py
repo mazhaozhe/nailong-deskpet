@@ -25,6 +25,9 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
+from hashlib import sha256
 import re
 import tempfile
 import uuid
@@ -116,9 +119,17 @@ async def claim_growth_action(event_id: str, request: Request,
 # 待办 CRUD
 # ===========================================================================
 @router.get("/todos", response_model=TodoListResponse)
-async def list_todos(request: Request,
-                     conn=Depends(get_conn)) -> TodoListResponse:
-    return TodoListResponse(data=storage.list_todos(conn, _uid(request)))
+def list_todos(request: Request) -> TodoListResponse:
+    """Run the whole read in one worker. Never retain results between requests."""
+    state = request.app.state
+    reader = getattr(state, "todo_reader", None)
+    if reader is None:
+        # ASGI clients without lifespan support still need schema initialization.
+        with closing(storage.get_connection()) as conn:
+            storage.init_schema(conn)
+            return TodoListResponse(data=storage.list_todos(conn, _uid(request)))
+    with state.todo_reader_lock:
+        return TodoListResponse(data=storage.list_todos(reader, _uid(request)))
 
 
 @router.post("/todos", response_model=TodoResponse)
@@ -196,36 +207,40 @@ async def parse_notice(req: NoticeParseRequest,
     """
     from apps.deskpet.backend.notice_rules import parse_notice_by_rules
 
+    from apps.deskpet.backend.notice_actions import normalize_pasted_prose
+    text = normalize_pasted_prose(req.notice_text)
     if req.mode == "agent":
         from apps.deskpet.backend.notice_document_service import review_pasted_notice
 
-        return await review_pasted_notice(req.notice_text, agent_enabled=agent_runtime.AgentRuntime.get_mode())
+        return await review_pasted_notice(text, agent_enabled=agent_runtime.AgentRuntime.get_mode())
 
     now_iso = clock.to_iso(clock.real_now())
     out = await gateway.invoke(
         schema=NoticeParseResult,
-        messages=notice_to_checklist.build_messages(req.notice_text, now_iso),
+        messages=notice_to_checklist.build_messages(text, now_iso),
         route="notice/parse", capability="parse_notice",
         prefer_manual=req.use_v4_pro)
     if out.data is not None:
         from apps.deskpet.backend.notice_document_agent import ground_pasted_tasks
 
-        data, restored = ground_pasted_tasks(out.data, req.notice_text, now_iso)
+        data, restored = ground_pasted_tasks(out.data, text, now_iso)
         if out.data.items and not data.items:
-            return NoticeParseResponse(data=parse_notice_by_rules(req.notice_text), mode="rules",
+            return NoticeParseResponse(data=parse_notice_by_rules(text), mode="rules",
                                        degraded=True, degrade_reason="模型行动引用核对失败，已保留本地清单")
         return NoticeParseResponse(data=data, mode="model", degraded=out.degraded,
+                                   extraction_stats={"model_retained": len(data.items) - restored,
+                                                     "rules_added": restored},
                                    degrade_reason=out.degrade_reason,
-                                   warnings=[f"规则补回 {restored} 项模型未覆盖的事项，请核对原文。"] if restored else [])
+                                   warnings=[f"规则补回 {restored} 项，请核对原文。"] if restored else [])
     return NoticeParseResponse(
-        data=parse_notice_by_rules(req.notice_text),
+        data=parse_notice_by_rules(text),
         mode="rules", degraded=True, degrade_reason=out.degrade_reason)
 
 
 @router.post("/notice/document")
 async def parse_notice_document(request: Request, filename: str = Query(min_length=1, max_length=255),
                                 mode: Literal["standard", "agent"] = "standard") -> StreamingResponse:
-    from apps.deskpet.backend.notice_document_service import document_events
+    from apps.deskpet.backend.notice_document_service import PageCache, document_events
     from apps.deskpet.backend.notice_documents import DOCUMENT_SUFFIXES, UNSUPPORTED_NOTICE_FILE
 
     if Path(filename).suffix.lower() not in DOCUMENT_SUFFIXES:
@@ -242,15 +257,23 @@ async def parse_notice_document(request: Request, filename: str = Query(min_leng
     file = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode="w+b")
     try:
         size = 0
+        digest = sha256()
         async for chunk in request.stream():
             size += len(chunk)
             if size > _MAX_NOTICE_UPLOAD_BYTES:
                 raise HTTPException(413, limit_detail)
+            digest.update(chunk)
             file.write(chunk)
         if not size:
             raise HTTPException(400, "文件是空的。")
         enabled = mode == "agent" and agent_runtime.AgentRuntime.get_mode()
-        return StreamingResponse(document_events(file, filename, mode, agent_enabled=enabled),
+        if not hasattr(request.app.state, "notice_pages"):
+            request.app.state.notice_pages = PageCache()
+        uid = _uid(request)
+        events = document_events(file, filename, mode, agent_enabled=enabled,
+                                 cache=request.app.state.notice_pages if uid != "anon-smoke" else None,
+                                 cache_key=(uid, Path(filename).suffix.lower(), digest.digest()))
+        return StreamingResponse(events,
                                  media_type="application/x-ndjson", background=BackgroundTask(file.close))
     except BaseException:
         file.close()
@@ -264,13 +287,16 @@ async def confirm_checklist(req: ChecklistConfirmRequest, request: Request,
 
     桌面端逐条提交日期，deadline_override 用于兼容旧客户端。
     """
-    created = storage.create_notice_todos(
-        conn, _uid(request),
-        items=[(item.text, req.deadline_override or item.deadline_hint, item.time_hint)
-               for item in req.items if not item.matched],
-        confirmation_id=str(req.confirmation_id) if req.confirmation_id is not None else None,
-    )
-    return ChecklistConfirmResponse(created=created)
+    try:
+        created, duplicates = storage.confirm_notice(
+            conn, _uid(request),
+            items=[(item.text, req.deadline_override or item.deadline_hint, item.time_hint)
+                   for item in req.items if not item.matched],
+            confirmation_id=str(req.confirmation_id) if req.confirmation_id else None,
+            notice_digest=req.notice_digest, duplicate_policy=req.duplicate_policy)
+    except storage.ConfirmationConflict as error:
+        raise HTTPException(409, str(error)) from error
+    return ChecklistConfirmResponse(created=created, duplicates=duplicates)
 
 
 # ===========================================================================
@@ -417,14 +443,14 @@ async def chat(req: ChatRequest, request: Request,
         else:
             previous = next((t["content"] for t in reversed(history) if t["role"] == "user"), "")
             response = ChatResponse(
-                data=chat_rules.fallback_reply(text, facts, previous),
+                data=chat_rules.fallback_reply(text, facts, previous,
+                                               history=[t["content"] for t in history if t["role"] == "user"]),
                 degraded=True, degrade_reason=out.degrade_reason or "模型返回空回复，已使用本地规则",
                 source="rule", source_detail="模型不可用：规则兜底，页面不空白")
 
     if response.data.reply.strip():
         response.growth = _record_chat_reply(conn, uid_, text, request_id)
-    chat_memory.chat_sessions.append(uid_, session_id, "user", text)
-    chat_memory.chat_sessions.append(uid_, session_id, "assistant", response.data.reply)
+    chat_memory.chat_sessions.append_exchange(uid_, session_id, text, response.data.reply)
     return response
 
 

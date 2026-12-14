@@ -18,7 +18,10 @@ estimate_cost 真实签名（apps/agent/runtime/token_tracker.py:151）：
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
+import os
 import threading
 from typing import Any, Optional
 
@@ -47,12 +50,14 @@ def _load() -> dict:
 
 def _save(data: dict) -> None:
     _log_path().parent.mkdir(parents=True, exist_ok=True)
-    _log_path().write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = _log_path()
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        json.dump(data, tmp, ensure_ascii=False, indent=2)
+    os.replace(tmp.name, path)
 
 
 def record_usage(route: str, model_id: str, usage: Optional[dict],
-                 pricing: Optional[dict]) -> tuple[Optional[float], str]:
+                 pricing: Optional[dict], *, event_id: str | None = None) -> tuple[Optional[float], str]:
     """记一次模型调用的真实用量与折算成本。
 
     参数：
@@ -65,6 +70,10 @@ def record_usage(route: str, model_id: str, usage: Optional[dict],
     线程安全：整个读-改-写在锁内（桌面单用户，账本很小）。
     """
     with _lock:
+        event = hashlib.sha256(event_id.encode()).hexdigest() if event_id else None
+        data = _load()
+        if event and any(e.get("event") == event for e in data["entries"]):
+            return None, "已记账"
         now = clock.real_now()
         if usage is None:
             entry = {
@@ -73,7 +82,8 @@ def record_usage(route: str, model_id: str, usage: Optional[dict],
                 "input_tokens": None, "output_tokens": None,
                 "cost_yuan": None, "note": "用量未知，跳过本次累计",
             }
-            data = _load()
+            if event:
+                entry["event"] = event
             data["entries"].append(entry)
             _save(data)
             return None, "用量未知"
@@ -93,7 +103,8 @@ def record_usage(route: str, model_id: str, usage: Optional[dict],
             "input_tokens": in_tok, "output_tokens": out_tok,
             "cost_yuan": cost, "note": note,
         }
-        data = _load()
+        if event:
+            entry["event"] = event
         data["entries"].append(entry)
         _save(data)
         return cost, note

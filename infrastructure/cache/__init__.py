@@ -30,7 +30,16 @@ def enable_llm_cache(db_path: str | Path) -> bool:
 
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        set_llm_cache(SQLiteCache(database_path=str(db_path)))
+        class MeteredCache(SQLiteCache):
+            def lookup(self, prompt, llm_string):
+                generations = super().lookup(prompt, llm_string)
+                for generation in generations or ():
+                    message = getattr(generation, "message", None)
+                    if message is not None:
+                        message.response_metadata["deskpet_cache_hit"] = True
+                return generations
+
+        set_llm_cache(MeteredCache(database_path=str(db_path)))
         log_step("llm_cache_enabled", path=str(db_path))
         return True
     except Exception as exc:  # 缓存不可用不应该阻断主流程

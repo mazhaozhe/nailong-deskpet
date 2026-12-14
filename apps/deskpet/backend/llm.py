@@ -89,6 +89,30 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
     return "other", text[:200]
 
 
+def _refresh_cache(model):
+    """Skip the failed lookup once, writing the new generation through to the original key."""
+    from langchain_core.caches import BaseCache
+    from langchain_core.globals import get_llm_cache
+
+    cache = getattr(model, "cache", None)
+    if cache is None or cache is True:
+        cache = get_llm_cache()
+    if not cache:
+        return False
+
+    class Refresh(BaseCache):
+        def lookup(self, prompt, llm_string):
+            return None
+
+        def update(self, prompt, llm_string, return_val):
+            cache.update(prompt, llm_string, return_val)
+
+        def clear(self, **kwargs):
+            raise RuntimeError("Cannot clear the shared cache during retry")
+
+    return Refresh()
+
+
 def _structured_call(model: Any, schema: Type[BaseModel],
                      messages: Sequence[dict]) -> Any:
     """统一的结构化调用构造：显式 tool_choice="auto"。
@@ -113,12 +137,20 @@ def _decode_first_json(text: str) -> Any:
     tool call 判成 invalid_tool_call、parsed=None。内容其实是好的，
     只是尾巴多了字符。raw_decode 只吃第一个完整对象，正好治这个。
     """
+    def unambiguous(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate field")
+        return obj
+
     start = text.find("{")
-    if start < 0:
+    if start < 0 or text[:start].strip():
         return None
     try:
-        payload, _end = json.JSONDecoder().raw_decode(text[start:])
+        payload, _end = json.JSONDecoder(object_pairs_hook=unambiguous).raw_decode(text[start:])
     except (json.JSONDecodeError, ValueError):
+        return None
+    if text[start + _end:].strip().strip("}").strip():
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -156,7 +188,10 @@ def _recover_structure(raw: Any, schema: Type[BaseModel]) -> Any:
         return None
 
     # 2. 坏的 tool call：参数串里抢救
-    for call in (getattr(msg, "invalid_tool_calls", None) or []):
+    invalid = getattr(msg, "invalid_tool_calls", None) or []
+    if len(invalid) + len(getattr(msg, "tool_calls", None) or []) > 1:
+        return None
+    for call in invalid:
         args = call.get("args")
         text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
         parsed = _validate_payload(_decode_first_json(text), schema)
@@ -174,7 +209,9 @@ def _recover_structure(raw: Any, schema: Type[BaseModel]) -> Any:
         return None
     if text.startswith("```"):      # 去掉 ```json 围栏
         parts = text.split("```")
-        text = parts[1] if len(parts) > 1 else text
+        if len(parts) != 3 or parts[2].strip():
+            return None
+        text = parts[1]
         if text[:4].lower() == "json":
             text = text[4:]
         text = text.strip().rstrip("`").strip()
@@ -296,7 +333,10 @@ class LlmGateway:
         want = MANUAL_ID if prefer_manual else PRIMARY_ID
         last_reason = ""
         bypass_cache = False
+        length_failure = False
         for _attempt in range(MAX_ATTEMPTS):
+            if _attempt and daily is not None and cost.today_cost_yuan() >= daily:
+                return Outcome(None, True, "今日成本已达每日上限，停止重试")
             try:
                 model = self._ensure_model(want)
             except Exception as exc:   # 模型层启用失败 → 如实归类，不走 500
@@ -312,29 +352,31 @@ class LlmGateway:
                     overrides: dict[str, Any] = {
                         "extra_body": {**(model.extra_body or {}), "thinking": {"type": "disabled"}},
                     }
-                    if bypass_cache:
-                        overrides["cache"] = False
                     model = model.model_copy(update=overrides)
+                if bypass_cache and hasattr(model, "model_copy"):
+                    model = model.model_copy(update={"cache": _refresh_cache(model)})
                 request = _structured_call(model, schema, messages)
                 raw = await request.ainvoke(messages)
             except Exception as exc:   # 通信类错误：不重试同档，直接走降级链
                 _, human = classify_error(exc)
-                last_reason = f"模型输出达到上限，重试失败：{human}" if bypass_cache else human
+                last_reason = f"模型输出达到上限，重试失败：{human}" if length_failure else human
                 break
 
             # 校验失败的调用同样烧了 token：先如实记账再谈重试
             message = raw.get("raw") if isinstance(raw, dict) else None
             usage = getattr(message, "usage_metadata", None)
-            call_cost, _note = cost.record_usage(
-                route, want, usage, self._pricing.get(want))
+            metadata = getattr(message, "response_metadata", None) or {}
+            call_cost = None
+            if not metadata.get("deskpet_cache_hit"):
+                call_cost, _note = cost.record_usage(route, want, usage, self._pricing.get(want))
             if (call_cost is not None and per_call is not None
                     and call_cost > per_call):
                 return Outcome(None, True,
                                f"单次成本 {call_cost:.4f} 元超上限"
                                f" {per_call} 元，自动降级")
 
-            metadata = getattr(message, "response_metadata", None) or {}
-            if disable_thinking and metadata.get("finish_reason") == "length":
+            if metadata.get("finish_reason") == "length":
+                length_failure = True
                 last_reason = "模型输出达到上限，已重试"
                 bypass_cache = True
                 continue
@@ -346,10 +388,13 @@ class LlmGateway:
                 parsed = _recover_structure(raw, schema)
                 if parsed is not None:
                     perr = None
+            if len(getattr(message, "tool_calls", None) or []) + len(getattr(message, "invalid_tool_calls", None) or []) > 1:
+                parsed = None
             if parsed is not None and perr is None:
                 return Outcome(parsed, False, "", model_id=want)
             failure = f"模型输出校验失败（{type(perr).__name__ if perr else 'schema不符'}）"
-            last_reason = f"模型输出达到上限，重试后{failure}" if bypass_cache else f"{failure}，已重试"
+            last_reason = f"模型输出达到上限，重试后{failure}" if length_failure else f"{failure}，已重试"
+            bypass_cache = True
         # 校验重试用尽 / 通信失败 → 降级链第二级：ollama-local 离线兜底
         fallback_outcome = await self._try_local_fallback(
             schema, messages, route, capability, session_id)

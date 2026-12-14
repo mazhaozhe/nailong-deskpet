@@ -15,6 +15,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import BinaryIO, Iterable, Iterator
 from zipfile import BadZipFile
 
@@ -71,8 +72,38 @@ def _local_ocr():
     })
 
 
-class _DocumentOcr:
+class PixelCache:
+    """Short-lived recognized lines only. Never cache images, page links or tasks."""
+    ttl = 120
+    max_chars = 16_384
+    limit = 32
+
     def __init__(self):
+        self._entries = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, owner, key):
+        with self._lock:
+            now = monotonic()
+            while self._entries and now - next(iter(self._entries.values()))[0] >= self.ttl:
+                self._entries.popitem(last=False)
+            entry = self._entries.get((owner, key))
+            return entry[1] if entry else None
+
+    def put(self, owner, key, lines):
+        if not owner or not lines or sum(map(len, lines)) > self.max_chars:
+            return
+        with self._lock:
+            self._entries.pop((owner, key), None)
+            self._entries[owner, key] = monotonic(), tuple(lines)
+            if len(self._entries) > self.limit:
+                self._entries.popitem(last=False)
+
+
+class _DocumentOcr:
+    def __init__(self, cache: PixelCache | None = None, owner: str = ""):
+        self.cache = cache if owner and owner != "anon-smoke" else None
+        self.owner = owner
         self.unavailable = False
         self.results: OrderedDict[tuple[str, tuple[int, int], bytes], tuple[str, ...]] = OrderedDict()
 
@@ -84,7 +115,12 @@ class _DocumentOcr:
         if key in self.results:
             self.results.move_to_end(key)
             return self.results[key], ""
+        if self.cache and (hit := self.cache.get(self.owner, key)):
+            return hit, ""
         with _OCR_LOCK:
+            # Another document may have finished identical pixels while we waited.
+            if self.cache and (hit := self.cache.get(self.owner, key)):
+                return hit, ""
             try:
                 engine = _local_ocr()
             except Exception:
@@ -97,6 +133,8 @@ class _DocumentOcr:
             except Exception:
                 logger.exception("Local notice OCR failed on an image")
                 return (), "图片识别失败，图片文字可能缺失。"
+            if self.cache:
+                self.cache.put(self.owner, key, lines)
         self.results[key] = lines
         if len(self.results) > _OCR_CACHE_LIMIT:
             self.results.popitem(last=False)
@@ -214,8 +252,7 @@ def _pdf_page_content(pdf, index: int) -> tuple[str, Image.Image | None, list[st
             return text, None, warnings
 
 
-def _pdf_pages(pdf, total: int) -> Iterator[DocumentPage]:
-    ocr = _DocumentOcr()
+def _pdf_pages(pdf, total: int, ocr: _DocumentOcr) -> Iterator[DocumentPage]:
     for index in range(total):
         location = f"第 {index + 1} 页"
         try:
@@ -251,7 +288,42 @@ def _cell_text(cell) -> str:
     return " / ".join(part.strip() for part in parts if part.strip())
 
 
+def _plain_grid(table: Table) -> str | None:
+    """Fast traversal for rectangular, single-run tables. Fall back as a unit."""
+    if table._tbl.xpath(".//w:vMerge|.//w:gridSpan|.//w:gridBefore|.//w:gridAfter|.//w:tbl"):
+        return None
+    lines = []
+    columns = len(table.columns)
+    for row in table._tbl.tr_lst:
+        cells = row.tc_lst
+        if len(cells) != columns:
+            return None
+        fields = []
+        for tc in cells:
+            if len(tc) != 2 or tc[0].tag != _CELL_PROPERTIES or tc[1].tag != _PARAGRAPH:
+                return None
+            para = tc[1]
+            if len(para) != 1 or para[0].tag != _RUN or len(para[0]) != 1 or para[0][0].tag != _TEXT:
+                return None
+            fields.append((para[0][0].text or "").strip())
+        if not lines:
+            headers = [_normalized_line(x).rstrip(":") for x in fields]
+            if not any(fields) or any(x in _ACTION_HEADERS for x in headers[1:]):
+                return None
+            deadlines = [i for i, name in enumerate(headers) if name in _DEADLINE_HEADERS]
+        else:
+            for i in deadlines:
+                if fields[i]:
+                    fields[i] = f"截止：{fields[i]}"
+        if any(fields):
+            lines.append(" | ".join(fields))
+    return "\n".join(lines)
+
+
 def _table_text(table: Table) -> str:
+    plain = _plain_grid(table)
+    if plain is not None:
+        return plain
     rows = []
     seen = {}
     deadline_columns = set()
@@ -307,10 +379,10 @@ def _recognize_image(source: Image.Image, ocr: _DocumentOcr) -> tuple[tuple[str,
             return ocr.recognize(rgb)
 
 
-def _image_pages(file: BinaryIO) -> Iterator[DocumentPage]:
+def _image_pages(file: BinaryIO, ocr: _DocumentOcr) -> Iterator[DocumentPage]:
     try:
         with Image.open(file, formats=("PNG", "JPEG")) as source:
-            lines, warning = _recognize_image(source, _DocumentOcr())
+            lines, warning = _recognize_image(source, ocr)
     except DocumentReadError:
         raise
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
@@ -335,8 +407,7 @@ def _word_image_lines(block: Paragraph | Table, ocr: _DocumentOcr, warnings: lis
         yield from lines
 
 
-def _word_pages(blocks: list[Paragraph | Table]) -> Iterator[DocumentPage]:
-    ocr = _DocumentOcr()
+def _word_pages(blocks: list[Paragraph | Table], ocr: _DocumentOcr) -> Iterator[DocumentPage]:
     heading = ""
     preceding = ""
     para_count = table_count = 0
@@ -377,8 +448,9 @@ def _plain_text(file: BinaryIO) -> str:
 
 
 @contextmanager
-def read_document(file: BinaryIO, filename: str) -> Iterator[tuple[int, Iterator[DocumentPage]]]:
+def read_document(file: BinaryIO, filename: str, *, pixels: PixelCache | None = None, owner: str = "") -> Iterator[tuple[int, Iterator[DocumentPage]]]:
     """Yield the section count and a streaming iterator over the selected document."""
+    ocr = _DocumentOcr(pixels, owner)
     suffix = Path(filename).suffix.lower()
     file.seek(0)
     if suffix == ".pdf":
@@ -392,7 +464,7 @@ def read_document(file: BinaryIO, filename: str) -> Iterator[tuple[int, Iterator
         try:
             with _PDFIUM_LOCK:
                 total = len(pdf)
-            yield total, _pdf_pages(pdf, total)
+            yield total, _pdf_pages(pdf, total, ocr)
         finally:
             with _PDFIUM_LOCK:
                 pdf.close()
@@ -401,10 +473,10 @@ def read_document(file: BinaryIO, filename: str) -> Iterator[tuple[int, Iterator
             blocks = list(Document(file).iter_inner_content())
         except (BadZipFile, PackageNotFoundError, XMLSyntaxError, KeyError, ValueError) as exc:
             raise DocumentReadError("无法打开 Word 文档，请检查文件是否完整。") from exc
-        yield len(blocks), _word_pages(blocks)
+        yield len(blocks), _word_pages(blocks, ocr)
     elif suffix == ".txt":
-        yield 1, iter((DocumentPage("全文", _plain_text(file)),))
+        yield 1, iter((DocumentPage("TXT 全文", _plain_text(file)),))
     elif suffix in _IMAGE_SUFFIXES:
-        yield 1, _image_pages(file)
+        yield 1, _image_pages(file, ocr)
     else:
         raise DocumentReadError(UNSUPPORTED_NOTICE_FILE)
