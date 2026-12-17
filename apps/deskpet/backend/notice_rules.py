@@ -213,7 +213,9 @@ def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[
     attendance = bool(preceding and re.search(r"会议(?:调整到|改到|定在|安排在)", preceding)
                       and re.search(r"参加|出席|到场", text) and not _WHEN.search(text))
     time_text = unicodedata.normalize("NFKC", preceding if linked or attendance else text)
-    dates = list(_WHEN.finditer(time_text))
+    dates = [m for m in _WHEN.finditer(time_text)
+             if not (time_text[m.end():].startswith("的") and
+                     re.search(r"(?:进|入|给|到|用|看|写|在|于|查|交|发)$", time_text[:m.start()].rstrip()))]
     if not dates:
         event_hint = re.search(r"下班前|下班后|下课后|下课前|来取前|取走前", time_text)
         exact = clock_from_quote(time_text)
@@ -443,7 +445,7 @@ def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
         seen.add(key)
         items.append(ChecklistItem(
             text=title, category=_classify_line(title), deadline_hint=deadline, time_hint=hint, action_evidence=action.evidence[:240],
-            needs_review=bool(conditional or action.evidence.startswith("只有") or unset or hint == "截止时间待确认" or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12|十二)\s*(?:[:：]|点|时)", hint)))))
+            needs_review=bool(action.needs_review or conditional or action.evidence.startswith("只有") or unset or hint == "截止时间待确认" or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12|十二)\s*(?:[:：]|点|时)", hint)))))
 
     return _notice_result(items)
 

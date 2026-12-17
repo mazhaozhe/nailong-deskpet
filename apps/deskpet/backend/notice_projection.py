@@ -1,11 +1,14 @@
 """Project validated actions into the editable preview, outside the LLM schema."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import date, datetime
 
 from . import clock, notice_rules
 from .notice_actions import CONDITION
+from .notice_contracts_v3 import ReviewedCandidate, SourceCalendar
 from .schemas import NoticeItemMeta, NoticeParseResponse, NoticeTimeFact
 
 
@@ -85,31 +88,56 @@ def _sitting_subject(source: str, evidence: str | None) -> str:
     return ""
 
 
+def _action_key(item, citations):
+    # Model batch numbers and row order are transport details. Keep the literal
+    # and the original source positions stable when the review reorders rows.
+    anchors = sorted((c["source"], c["layer"], c["start"], c["end"])
+                     for c in citations if c["role"] == "action")
+    identity = [anchors or sorted(item.sources or [item.source or ""]), item.action_evidence or item.text]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
 def project(response: NoticeParseResponse, *, now: datetime, source_text: str,
-            lineage: list[str | None] | None = None) -> NoticeParseResponse:
+            lineage: list[str | None] | None = None, materials: dict[str, str] | None = None,
+            validated: list[ReviewedCandidate] | None = None,
+            model_calendars: list[SourceCalendar | None] | None = None) -> NoticeParseResponse:
     """Resolve soft dates once. Receipt time alone never upgrades a hint to an alarm."""
-    published = notice_rules.publication_dates(source_text)
-    ambiguous = len(published) > 1 or (not published and re.search(r"旧截图|转述|转发自|旧通知", source_text))
-    base = next(iter(published)) if len(published) == 1 else clock.shanghai_date(now)
+    today = clock.shanghai_date(now)
+    default = SourceCalendar.from_texts([source_text], today) if not materials else SourceCalendar(None)
     meta = []
+    calendars = {text: SourceCalendar.from_texts([text], today) for text in set((materials or {}).values())}
     for i, item in enumerate(response.data.items):
+        row = validated[i] if validated else None
+        citations = list(row.citations) if row else []
+        verified = model_calendars[i] if model_calendars else None
+        calendar = verified or default
+        if materials and not verified:
+            texts = {materials[s] for s in item.sources or [item.source] if s in materials}
+            if len(texts) == 1:
+                calendar = calendars[next(iter(texts))]
+        base = calendar.day
         model_id = lineage[i] if lineage else None
         facts = []
         parts = []
         codes = ["verify"] if item.needs_review else []
+        if row:
+            codes.extend(row.review_codes)
+        if verified and not base:
+            codes.append("time_unresolved")
         hint = item.time_hint
         if hint:
-            anchor = "source"
-            relative = _DATE_LABEL.match(hint)
-            if event := _EVENT_DAY.match(hint):
-                resolved = None if ambiguous else _event_date(event, base)
+            anchor = verified.kind if verified else "source"
+            # A checked model time already belongs to its own citation's calendar.
+            relative = not row and not verified and _DATE_LABEL.match(hint)
+            if not row and not verified and (event := _EVENT_DAY.match(hint)):
+                resolved = _event_date(event, base) if base else None
                 if resolved and len(resolved + hint[event.end():]) <= 80:
                     item.time_hint = hint = resolved + hint[event.end():]
-                    anchor = "published" if published else "received"
+                    anchor = calendar.kind
                 else:
                     codes.append("time_unresolved")
-            elif relative and not ambiguous:
-                anchor = "published" if published else "received"
+            elif relative and base:
+                anchor = calendar.kind
                 resolved = "；".join(_DATE_LABEL.sub(
                     lambda m: notice_rules._relative_date(m[1], base).isoformat(), part)
                     for part in hint.split("；"))
@@ -125,18 +153,21 @@ def project(response: NoticeParseResponse, *, now: datetime, source_text: str,
                 parts = [_hint_fact(part, "source" if part.startswith("截止") else anchor, activity=activity)
                          for part in hint.split("；") if part]
             facts.append(_hint_fact(hint, anchor, activity=activity))
+            if row and row.time_role and not parts:
+                facts[-1].role = row.time_role
         if item.deadline_hint:
             if hint and not CONDITION.match(item.text) and re.match(r"^\d{4}-\d\d-\d\d(?: |$)", hint):
                 if hint[:10] > clock.shanghai_date(item.deadline_hint).isoformat():
                     item.needs_review = True
                     codes.append("time_conflict")
             facts.append(NoticeTimeFact(role="deadline", value=item.deadline_hint.isoformat(),
-                                        precision="clock", anchor_kind="source"))
-        title = _action(item.text, hint, item.deadline_hint)
-        subject = _sitting_subject(source_text, item.action_evidence)
+                                        precision="clock", anchor_kind=verified.kind if verified else "source"))
+        title = item.text if model_id else _action(item.text, hint, item.deadline_hint)
+        subject = "" if model_id else _sitting_subject(source_text, item.action_evidence)
         if subject and subject not in title:
             title = subject + title
         meta.append(NoticeItemMeta(item_id=model_id or f"r{i}", origin="model" if model_id else "rules",
+                                   action_key=_action_key(item, citations), citations=citations,
                                    action_text=title, time_facts=facts, time_parts=parts, review_codes=codes))
     response.item_meta = meta
     response.data.summary = "、".join(row.action_text for row in meta[:3])

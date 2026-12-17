@@ -111,6 +111,9 @@ def _has_todo_time_hint(conn: sqlite3.Connection) -> bool:
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
+    from . import chat_preferences, chat_delivery_v3
+    chat_delivery_v3.init(conn)
+    chat_preferences.init(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS notice_requests (
         user_id TEXT NOT NULL, confirmation_id TEXT NOT NULL, digest TEXT,
         fingerprint TEXT NOT NULL, PRIMARY KEY(user_id, confirmation_id))""")
@@ -320,17 +323,23 @@ def chat_profile(conn: sqlite3.Connection, user_id: str) -> tuple[int, float]:
     return clock.known_days(first_seen, clock.real_now()), state["score"] / intimacy.UNIT
 
 
-def pending_summary(conn: sqlite3.Connection, user_id: str, limit: int, *, times=None) -> tuple[int, list[str], tuple[str, datetime] | None]:
+def pending_summary(conn: sqlite3.Connection, user_id: str, limit: int, *, times=None,
+                    offset: int = 0, include_nearest: bool = True) -> tuple[int, list[str], tuple[str, datetime] | None]:
     """Keep count, preview and deadline rows in the same SQLite statement snapshot."""
-    rows = conn.execute("""
-        SELECT 0, count(*), NULL FROM todos INDEXED BY idx_pending_created WHERE user_id=? AND status='pending'
-        UNION ALL SELECT 1, title, deadline FROM (
-            SELECT title, deadline FROM todos WHERE user_id=? AND status='pending'
-            ORDER BY created_at, rowid LIMIT ?)
-        UNION ALL SELECT 2, title, deadline FROM (
+    query = "SELECT 0, count(*), NULL FROM todos INDEXED BY idx_pending_created WHERE user_id=? AND status='pending'"
+    params = [user_id]
+    if limit > 0:
+        query += """ UNION ALL SELECT 1, title, deadline FROM (
+            SELECT title, deadline FROM todos INDEXED BY idx_pending_created WHERE user_id=? AND status='pending'
+            ORDER BY created_at, rowid LIMIT ? OFFSET ?)"""
+        params.extend((user_id, limit, max(0, offset)))
+    if include_nearest:
+        # Legacy timestamps may have different UTC offsets. Preserve instant comparison and tie order.
+        query += """ UNION ALL SELECT 2, title, deadline FROM (
             SELECT title, deadline FROM todos INDEXED BY idx_pending_due
-            WHERE user_id=? AND status='pending' AND deadline IS NOT NULL ORDER BY created_at, rowid)
-        """, (user_id, user_id, max(0, limit), user_id))
+            WHERE user_id=? AND status='pending' AND deadline IS NOT NULL ORDER BY created_at, rowid)"""
+        params.append(user_id)
+    rows = conn.execute(query, params)
     count = rows.fetchone()[1]
     titles = []
     nearest = None

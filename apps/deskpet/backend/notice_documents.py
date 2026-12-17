@@ -54,6 +54,8 @@ class DocumentPage:
     ocr_text: str = ""
     warnings: tuple[str, ...] = ()
     timing_for: str = ""
+    cells: tuple[tuple[int, int, int, int], ...] = ()
+    original: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -141,6 +143,57 @@ class _DocumentOcr:
         return lines, ""
 
 
+_OWNER = re.compile(r"(?P<who>[\w·]{1,16})(?:负责|的任务|的分工)[：:]?")
+_READER = {"你", "您", "我方", "我们", "本人", "自己"}
+
+
+def _role_columns(lines, bounds):
+    """Only transpose a grid with aligned owner headings and clear gutters."""
+    if len(lines) < 4:
+        return None
+    top = min(b[1] for b in bounds)
+    height = sorted(b[3] - b[1] for b in bounds)[len(lines)//2]
+    if height <= 0:
+        return None
+    heads = sorted((i for i,b in enumerate(bounds) if b[1]-top < height*.6),
+                   key=lambda i: bounds[i][0])
+    if not 2 <= len(heads) <= 12 or not all(_OWNER.fullmatch(lines[i].strip()) for i in heads):
+        return None
+    starts = [bounds[i][0] for i in heads]
+    columns = [[] for _ in starts]
+    for i, (left, y, right, _) in enumerate(bounds):
+        ix = min(range(len(starts)), key=lambda j: abs(starts[j]-left))
+        if abs(starts[ix]-left) > height*1.5:
+            return None
+        if ix+1 < len(starts) and right > starts[ix+1]-height*.5:
+            return None
+        columns[ix].append(i)
+    groups = []
+    for head, indices in zip(heads, columns):
+        indices.sort(key=lambda i: bounds[i][1])
+        if len(indices) < 2 or indices[0] != head:
+            return None
+        body = _wrap_lines([lines[i] for i in indices[1:]], [bounds[i] for i in indices[1:]])
+        groups.append("\n".join([lines[head], *body]))
+    # Keep repetitions under distinct owners through _additional_text deduplication.
+    return tuple(groups)
+
+
+def reader_column(text: str) -> str | None:
+    """Local fallback only. None indicates a flattened, unattributable owner grid."""
+    lines = text.splitlines()
+    headings = [(i, match["who"]) for i, line in enumerate(lines)
+                if (match := _OWNER.fullmatch(line.strip()))]
+    if len(headings) < 2 or headings[0][0] != 0:
+        return text
+    sections = [(i+1, headings[k+1][0] if k+1 < len(headings) else len(lines), who)
+                for k, (i, who) in enumerate(headings)]
+    if any(start >= end for start, end, _ in sections):
+        return None
+    own = ["\n".join(lines[start:end]) for start, end, who in sections if who in _READER]
+    return "\n".join(own) if own else None
+
+
 def _merge_wrapped_ocr_lines(lines, boxes) -> tuple[str, ...]:
     """Reassemble tightly spaced, aligned lines when the preceding line fills the text width."""
     if boxes is None or len(lines) != len(boxes) or len(lines) < 2:
@@ -149,6 +202,10 @@ def _merge_wrapped_ocr_lines(lines, boxes) -> tuple[str, ...]:
     for box in boxes:
         xs, ys = zip(*box)
         bounds.append((min(xs), min(ys), max(xs), max(ys)))
+    return _role_columns(lines, bounds) or _wrap_lines(lines, bounds)
+
+
+def _wrap_lines(lines, bounds):
     right_edge = max(right for _, _, right, _ in bounds)
     merged = [lines[0]]
     for index in range(1, len(lines)):
@@ -208,20 +265,22 @@ def _join_pdf_prose(text: str) -> str:
 
 
 def _additional_text(text: str, lines: Iterable[str]) -> str:
-    seen = set()
-    selectable = {_normalized_line(part).replace(" ", "") for part in _SENTENCE_END.split(text)}
-    additional = []
-    for line in lines:
-        key = _normalized_line(line)
-        if key in seen or not any(char.isalnum() for char in key):
-            continue
-        seen.add(key)
-        if _SENTENCE_END.search(line) or key.replace(" ", "") not in selectable:
-            additional.append(line.strip())
+    from collections import Counter
+    # OCR line numbers carry position. Identical rows can belong to different people.
+    additional = [line.strip() for line in lines if any(c.isalnum() for c in line)]
+    if not text:
+        return "\n".join(additional)
+    selectable = Counter(_normalized_line(part).replace(" ", "") for part in _SENTENCE_END.split(text))
     # OCR can wrap a sentence over several lines. Compare the full sentence so
     # a shorter instruction cannot be mistaken for a longer one containing a negation.
-    return "".join(part for part in _SENTENCE_END.split("\n".join(additional))
-                   if _normalized_line(part).replace(" ", "") not in selectable).strip()
+    kept = []
+    for part in _SENTENCE_END.split("\n".join(additional)):
+        key = _normalized_line(part).replace(" ", "")
+        if key and selectable[key]:
+            selectable[key] -= 1
+        else:
+            kept.append(part)
+    return "".join(kept).strip()
 
 
 def _pdf_page_content(pdf, index: int) -> tuple[str, Image.Image | None, list[str]]:
@@ -229,7 +288,7 @@ def _pdf_page_content(pdf, index: int) -> tuple[str, Image.Image | None, list[st
     with _PDFIUM_LOCK, closing(pdf[index]) as page:
         try:
             with closing(page.get_textpage()) as text_page:
-                text = _join_pdf_prose(text_page.get_text_bounded().replace("\r\n", "\n").strip())
+                text = text_page.get_text_bounded().replace("\r\n", "\n").strip()
         except pdfium.PdfiumError:
             text = ""
             warnings.append("读取 PDF 文本层失败。")
@@ -267,7 +326,7 @@ def _pdf_pages(pdf, total: int, ocr: _DocumentOcr) -> Iterator[DocumentPage]:
             if warning:
                 warnings.append(warning)
             ocr_text = _additional_text(text, lines)
-        yield DocumentPage(location, text, ocr_text, tuple(warnings))
+        yield DocumentPage(location, _join_pdf_prose(text), ocr_text, tuple(warnings), original=text)
 
 
 _CELL_PROPERTIES, _PARAGRAPH, _RUN, _TEXT = map(qn, ("w:tcPr", "w:p", "w:r", "w:t"))
@@ -320,11 +379,19 @@ def _plain_grid(table: Table) -> str | None:
     return "\n".join(lines)
 
 
-def _table_text(table: Table) -> str:
+def _table_text(table: Table, positions=None) -> str:
     plain = _plain_grid(table)
     if plain is not None:
+        if positions is not None:
+            start = 0
+            for row, line in enumerate(plain.splitlines(), 1):
+                for column, field in enumerate(line.split(" | "), 1):
+                    positions.append((start, start + len(field), row, column))
+                    start += len(field) + 3
+                start -= 2
         return plain
     rows = []
+    coordinates = []
     seen = {}
     deadline_columns = set()
     action_columns = set()
@@ -359,13 +426,23 @@ def _table_text(table: Table) -> str:
             cells[column] = text
         if any(cells.values()):
             # Rules expect the action first, even in a table sorted by owner or date.
-            fields = [value for col, value in cells.items() if col in action_columns]
-            fields.extend(value for col, value in cells.items() if col not in action_columns)
+            order = sorted(cells, key=lambda col: col not in action_columns)
+            fields = [cells[col] for col in order]
+            coords = [(row_index + 1, col + 1, len(cells[col])) for col in order]
             text = " | ".join(fields)
             if continued_row is not None:
                 rows[continued_row] += f" | {text}"
+                coordinates[continued_row].extend(coords)
             else:
                 rows.append(text)
+                coordinates.append(coords)
+    if positions is not None:
+        start = 0
+        for line in coordinates:
+            for row, column, size in line:
+                positions.append((start, start + size, row, column))
+                start += size + 3
+            start -= 2
     return "\n".join(rows)
 
 
@@ -391,7 +468,7 @@ def _image_pages(file: BinaryIO, ocr: _DocumentOcr) -> Iterator[DocumentPage]:
 
 
 def _word_image_lines(block: Paragraph | Table, ocr: _DocumentOcr, warnings: list[str]) -> Iterator[str]:
-    image_ids = dict.fromkeys(blip.get(qn("r:embed")) for blip in block._element.xpath(".//a:blip"))
+    image_ids = (blip.get(qn("r:embed")) for blip in block._element.xpath(".//a:blip"))
     for image_id in image_ids:
         if image_id is None:
             continue
@@ -413,10 +490,11 @@ def _word_pages(blocks: list[Paragraph | Table], ocr: _DocumentOcr) -> Iterator[
     para_count = table_count = 0
     for block in blocks:
         paragraph = False
+        positions = []
         if isinstance(block, Table):
             table_count += 1
             location = f"表格 {table_count}"
-            text = _table_text(block)
+            text = _table_text(block, positions)
         else:
             para_count += 1
             location = f"第 {para_count} 段"
@@ -428,12 +506,13 @@ def _word_pages(blocks: list[Paragraph | Table], ocr: _DocumentOcr) -> Iterator[
         if heading:
             location = f"{heading} · {location}"
         warnings: list[str] = []
-        ocr_text = _additional_text(text, _word_image_lines(block, ocr, warnings))
+        # Embedded illustrations and typed text occupy distinct locations.
+        ocr_text = _additional_text("", _word_image_lines(block, ocr, warnings))
         # Keep the original paragraph and its source for model review. Blank paragraphs,
         # headings and tables end the preceding task's chain of timing corrections.
         timing_for = preceding if paragraph and preceding and is_timing_line(text) else ""
         preceding = timing_for or (location if paragraph else "")
-        yield DocumentPage(location, text, ocr_text, tuple(dict.fromkeys(warnings)), timing_for)
+        yield DocumentPage(location, text, ocr_text, tuple(dict.fromkeys(warnings)), timing_for, tuple(positions))
 
 
 def _plain_text(file: BinaryIO) -> str:

@@ -34,6 +34,8 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import CancelledError
+from contextlib import contextmanager
 from contextvars import ContextVar
 import importlib
 import json
@@ -41,7 +43,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from pydantic import BaseModel, Field
 
@@ -77,6 +79,18 @@ SEARCH_ALLOWED_HOSTS = {
 
 # 系统提示词（桌宠专用；注入面口径见 §2.D）
 _allow_search = ContextVar("deskpet_allow_search", default=True)
+_style = ContextVar("deskpet_style", default="")
+
+
+@contextmanager
+def approval_style(style: str):
+    """An approval arrives in a separate request after the first turn reset its context."""
+    token = _style.set(style)
+    try:
+        yield
+    finally:
+        _style.reset(token)
+
 _NO_SEARCH = re.compile(r"(?:不要|不用|别|禁止|无需|不许|不必|不)(?:再|去|使用)?(?:联网|上网|搜索|查资料|查询|查任何|调用工具)")
 
 
@@ -262,7 +276,6 @@ class AgentRuntime:
         self._agent: Any = None            # langgraph agent（懒构建）
         self._model_id = MODEL_ID
         self._pricing: Optional[dict] = None
-        self._usage_epoch = uuid.uuid4().hex
         self._tool_names: list[str] = []
         # 单飞：一次只跑一个 graph 调用。整条链路走 ainvoke——
         # run_shell 是 async 工具，LangChain 不支持「同步调异步工具」
@@ -271,6 +284,7 @@ class AgentRuntime:
         # 审批簿：approval_id -> 簿子；thread 索引用于新消息前的超时清账
         self._pending: dict[str, dict] = {}
         self._pending_by_thread: dict[str, str] = {}
+        self._threads: dict[tuple[str, str], str] = {}
         self.session_calls = 0             # 本会话（进程存活期）agent 调用数
         self.session_cost_yuan = 0.0
 
@@ -433,7 +447,6 @@ class AgentRuntime:
             HumanInTheLoopMiddleware,
             dynamic_prompt,
             ModelCallLimitMiddleware,
-            ModelRetryMiddleware,
             ToolCallLimitMiddleware,
             ToolErrorMiddleware,
             ToolRetryMiddleware,
@@ -446,7 +459,8 @@ class AgentRuntime:
             api_key=key,
             api_base=self._base_url,
             temperature=0.2,
-            max_retries=2,
+            max_retries=0,
+            cache=False,
         )
 
         def on_tool_error(exc: Exception, request: Any) -> str:
@@ -475,8 +489,8 @@ class AgentRuntime:
             last = request.messages[-1] if request.messages else None
             if getattr(last, "type", "") == "human" and isinstance(last.content, str):
                 if hint := turn_guidance(last.content):
-                    return SYSTEM_PROMPT + "\n" + hint
-            return SYSTEM_PROMPT
+                    return SYSTEM_PROMPT + _style.get() + "\n" + hint
+            return SYSTEM_PROMPT + _style.get()
 
         middleware = [
             conversation_style,
@@ -489,7 +503,6 @@ class AgentRuntime:
                                 retry_on=(ConnectionError, TimeoutError),
                                 backoff_factor=2.0, initial_delay=1.0,
                                 max_delay=15.0, jitter=True),
-            ModelRetryMiddleware(max_retries=2, backoff_factor=2.0),
             HumanInTheLoopMiddleware(interrupt_on=interrupt_on),
         ]
 
@@ -511,11 +524,17 @@ class AgentRuntime:
                 self._agent = self._build_agent()
             return self._agent
 
-    def reset(self) -> None:
+    def revoke_access(self) -> None:
+        """Detach pending and in-flight work without clearing usage counters."""
         with self._lock:
             self._agent = None
             self._pending.clear()
             self._pending_by_thread.clear()
+            self._threads.clear()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.revoke_access()
             self.session_calls = 0
             self.session_cost_yuan = 0.0
 
@@ -524,18 +543,38 @@ class AgentRuntime:
     # ------------------------------------------------------------------
     def _record_message_costs(self, messages: list, thread_id: str = "") -> float:
         total = 0.0
-        for position, msg in enumerate(messages):
-            if (getattr(msg, "response_metadata", None) or {}).get("deskpet_cache_hit"):
+        for msg in messages:
+            metadata = getattr(msg, "response_metadata", None) or {}
+            if metadata.get("deskpet_cache_hit"):
                 continue
             usage = getattr(msg, "usage_metadata", None)
-            if not usage:
+            if not usage and not (getattr(msg, "type", "") == "ai" and metadata.get("finish_reason")):
                 continue
+            # Position changes when history is trimmed. Two equal responses are
+            # still separate events. Bind a missing ID to the response itself
+            # so a checkpoint copy retains it, without hashing user content.
+            with self._lock:
+                event = metadata.get("response_id") or metadata.get("id") or getattr(msg, "id", None)
+                if not event:
+                    response = getattr(msg, "response_metadata", None)
+                    if isinstance(response, dict):
+                        event = response.setdefault("deskpet_usage_id", uuid.uuid4().hex)
+                    else:
+                        event = getattr(msg, "_deskpet_usage_id", None)
+                        if not event:
+                            event = uuid.uuid4().hex
+                            try:
+                                setattr(msg, "_deskpet_usage_id", event)
+                            except (AttributeError, TypeError):
+                                _audit("usage_identity_unavailable")
+                                continue
             recorded, _note = cost.record_usage(
                 "agent/chat", self._model_id, usage, self._pricing,
-                event_id=getattr(msg, "id", None) or f"{self._usage_epoch}/{thread_id}/{position}")
+                event_id=str(event), phase="agent")
             if recorded is not None:
                 total += recorded
-        self.session_cost_yuan = round(self.session_cost_yuan + total, 6)
+        with self._lock:
+            self.session_cost_yuan = round(self.session_cost_yuan + total, 6)
         return total
 
     # ------------------------------------------------------------------
@@ -579,17 +618,49 @@ class AgentRuntime:
     # ------------------------------------------------------------------
     # 审批簿
     # ------------------------------------------------------------------
+    async def _dispatch(self, thread_id: str, start: Callable[[], Awaitable[dict]],
+                        *, new_turn: bool = False, approval_time: float | None = None) -> dict:
+        # wait_for may schedule this coroutine later. Do not even construct the
+        # provider coroutine before checking the live session and permissions.
+        if (thread_id not in self._threads.values() or not self.get_mode()
+                or settings.get_switch() == settings.SWITCH_OFF):
+            raise RuntimeError("会话或权限已变更，未发送。")
+        daily = settings.get_cost_caps().get("daily_yuan")
+        if daily is not None and cost.today_cost_yuan() >= daily:
+            raise RuntimeError("今日成本已达每日上限，未发送。")
+        if approval_time is not None and time.monotonic() - approval_time >= APPROVAL_TTL_SECONDS:
+            raise RuntimeError("审批已超时，操作未执行。")
+        if new_turn:
+            self.session_calls += 1
+            _audit("agent_chat_start", thread_id=thread_id)
+        return await start()
+
+    def _retire_interrupted(self, thread_id: str) -> None:
+        # A consumed approval cannot be resumed by the next independent turn.
+        # Only detach that checkpoint, never a newer session for the same uid.
+        with self._lock:
+            for key, current in self._threads.items():
+                if current == thread_id:
+                    del self._threads[key]
+                    break
+
     async def _reject_expired(self, thread_id: str, decisions: list[dict]):
         # A reject can still cause another model turn. Never grant new network
         # permissions or bypass the daily limit for background cleanup.
         daily = settings.get_cost_caps().get("daily_yuan")
         if daily is not None and cost.today_cost_yuan() >= daily:
+            self._retire_interrupted(thread_id)
             return
         token = _allow_search.set(False)
         try:
-            result = await asyncio.wait_for(self._resume(thread_id, decisions), timeout=WALL_CLOCK_SECONDS)
+            result = await asyncio.wait_for(
+                self._dispatch(thread_id, lambda: self._resume(thread_id, decisions)),
+                timeout=WALL_CLOCK_SECONDS)
             if isinstance(result, dict):
                 self._record_message_costs(result.get("messages", []), thread_id)
+        except (Exception, CancelledError):
+            self._retire_interrupted(thread_id)
+            raise
         finally:
             _allow_search.reset(token)
 
@@ -602,7 +673,7 @@ class AgentRuntime:
         if not book:
             self._pending_by_thread.pop(thread_id, None)
             return False
-        if time.monotonic() - book["created_mono"] <= APPROVAL_TTL_SECONDS:
+        if time.monotonic() - book["created_mono"] < APPROVAL_TTL_SECONDS:
             return False
         decisions = [{"type": "reject"} for _ in book["action_requests"]]
         self._pending.pop(approval_id, None)
@@ -626,12 +697,14 @@ class AgentRuntime:
     # 主入口：/agent/chat
     # ------------------------------------------------------------------
     async def chat(self, uid: str, session_id: str, message: str,
-                   *, receipt: tuple[str, str | None] | None = None) -> dict:
+                   *, receipt: tuple[str, str | None] | None = None, style: str = "") -> dict:
         cap = capabilities.get("agent_chat")
         if cap is None or not cap.enabled:
             return self._degraded("能力 agent_chat 未登记或已停用")
         if not self.get_mode():
             return self._degraded("Agent 模式未打开（第四态开关=关）")
+        if settings.get_switch() == settings.SWITCH_OFF:
+            return self._degraded("模型开关已关闭，未调用 Agent。")
         if not (importlib.import_module("os").environ.get(KEY_ENV, "") or "").strip():
             from apps.deskpet.backend import chat_rules
 
@@ -651,32 +724,44 @@ class AgentRuntime:
                 f"今日成本 {cost.today_cost_yuan():.4f} 元已达每日上限"
                 f" {daily} 元，Agent 已自动降级停手")
 
-        thread_id = f"{uid}:{session_id}"
+        thread_id = self.thread_key(uid, session_id)
 
         # 单飞 + 懒构建放线程池（import langchain 不能堵事件循环）
         if not self._busy.acquire(blocking=False):
             return self._degraded("上一次 Agent 调用还在执行，请稍等它跑完")
-        search_token = _allow_search.set(not _NO_SEARCH.search(message))
+        pending = self._pending.get(self._pending_by_thread.get(thread_id))
+        if pending and time.monotonic() - pending["created_mono"] < APPROVAL_TTL_SECONDS:
+            self._busy.release()
+            return self._degraded("请先处理上一次审批。")
+        search_token = _allow_search.set(bool(re.search(r"查一下|搜索|查询|查查|联网查|上网|搜一下", message))
+                                         and not _NO_SEARCH.search(message))
+        style_token = _style.set(style)
         try:
             try:
                 agent = await asyncio.to_thread(self._ensure_built)
             except _BuildError as exc:
                 return self._degraded(str(exc))
 
+            def still_active():
+                return (self._threads.get((uid, session_id)) == thread_id
+                        and settings.get_switch() != settings.SWITCH_OFF and self.get_mode())
+
+            if not still_active():
+                return self._degraded("会话或权限已变更，未发送。")
             # 该 thread 上有超时审批 → 先按默认拒绝清账
             if await self._expire_stale(thread_id):
                 if daily is not None and cost.today_cost_yuan() >= daily:
                     return self._degraded("今日成本已达每日上限，Agent 已停手")
 
+            if not still_active():
+                return self._degraded("会话或权限已变更，未发送。")
             config = {"configurable": {"thread_id": thread_id}}
             payload = {"messages": [{"role": "user", "content": message}]}
-            self.session_calls += 1
-            _audit("agent_chat_start", uid=uid, thread_id=thread_id,
-                   message=_mask_secrets(message))
             try:
                 # ainvoke 而非 invoke：run_shell 是 async 工具，同步调用必炸
                 result = await asyncio.wait_for(
-                    agent.ainvoke(payload, config), timeout=WALL_CLOCK_SECONDS)
+                    self._dispatch(thread_id, lambda: agent.ainvoke(payload, config), new_turn=True),
+                    timeout=WALL_CLOCK_SECONDS)
             except asyncio.TimeoutError:
                 _audit("agent_chat_timeout", thread_id=thread_id,
                        seconds=WALL_CLOCK_SECONDS)
@@ -687,8 +772,12 @@ class AgentRuntime:
                 kind_text = _strip_secrets_from_error(f"{type(exc).__name__}: {exc}")
                 _audit("agent_chat_error", thread_id=thread_id, error=kind_text)
                 return self._degraded(f"Agent 调用失败：{kind_text}")
+            if not still_active():
+                self._record_message_costs(result.get("messages", []), thread_id)
+                return self._degraded("会话已更新，旧回复已丢弃。")
             return await self._finish_run(result, uid, thread_id, receipt)
         finally:
+            _style.reset(style_token)
             _allow_search.reset(search_token)
             self._busy.release()
 
@@ -753,6 +842,21 @@ class AgentRuntime:
     # ------------------------------------------------------------------
     # 审批：/agent/approve
     # ------------------------------------------------------------------
+    def pending_prompt(self, uid: str, approval_id: str, event: str) -> dict | None:
+        """Read a live approval without changing its scope, decisions or expiry."""
+        with self._lock:
+            book = self._pending.get(approval_id)
+            if not book or book["uid"] != uid or not book.get("growth_receipt"):
+                return None
+            thread = book["thread_id"]
+            if (book["growth_receipt"][1] != event or self._pending_by_thread.get(thread) != approval_id
+                    or time.monotonic() - book["created_mono"] >= APPROVAL_TTL_SECONDS
+                    or not self.get_mode() or settings.get_switch() == settings.SWITCH_OFF):
+                return None
+            from copy import deepcopy
+            return dict(status="pending_approval", approval_id=approval_id, thread_id=thread,
+                        action_requests=deepcopy(book["action_requests"]))
+
     async def approve(self, uid: str, approval_id: str,
                       decisions: list[str]) -> dict:
         book = self._pending.get(approval_id)
@@ -761,6 +865,9 @@ class AgentRuntime:
                     "degrade_reason": "approval_id 不存在或已被消费（重复提交无效）"}
         if book["uid"] != uid:
             return {"status": "degraded", "degrade_reason": "审批不属于当前用户"}
+        if settings.get_switch() == settings.SWITCH_OFF or not self.get_mode():
+            self.invalidate(uid)
+            return self._degraded("模型或 Agent 已关闭，审批失效。")
         if len(decisions) != len(book["action_requests"]):
             return {"status": "degraded",
                     "degrade_reason": f"decisions 数量（{len(decisions)}）必须与"
@@ -770,7 +877,7 @@ class AgentRuntime:
             if d not in ("approve", "reject"):
                 return {"status": "degraded",
                         "degrade_reason": f"非法决定类型：{d}"}
-        if time.monotonic() - book["created_mono"] > APPROVAL_TTL_SECONDS:
+        if time.monotonic() - book["created_mono"] >= APPROVAL_TTL_SECONDS:
             if not self._busy.acquire(blocking=False):
                 return self._degraded("Agent 正在执行其它调用，请稍后重试审批")
             try:
@@ -794,22 +901,35 @@ class AgentRuntime:
         search_token = _allow_search.set(book.get("allow_search", True))
         try:
             if self._agent is None:
+                self._retire_interrupted(book["thread_id"])
                 return {"status": "degraded",
                         "degrade_reason": "Agent 运行时已被重置，审批失效"}
             try:
                 result = await asyncio.wait_for(
-                    self._resume(book["thread_id"],
-                                 [{"type": d} for d in decisions]),
+                    self._dispatch(book["thread_id"], lambda: self._resume(
+                        book["thread_id"], [{"type": d} for d in decisions]),
+                        approval_time=book["created_mono"]),
                     timeout=WALL_CLOCK_SECONDS)
             except asyncio.TimeoutError:
+                self._retire_interrupted(book["thread_id"])
                 return {"status": "degraded",
                         "degrade_reason":
                             f"审批后的执行超过 {WALL_CLOCK_SECONDS} 秒墙钟上限，已结束"}
             except Exception as exc:
+                self._retire_interrupted(book["thread_id"])
                 return self._degraded(
                     "恢复执行失败：" + _strip_secrets_from_error(
                         f"{type(exc).__name__}: {exc}"))
-            return await self._finish_run(result, uid, book["thread_id"], book.get("growth_receipt"))
+            except CancelledError:
+                self._retire_interrupted(book["thread_id"])
+                raise
+            receipt = book.get("growth_receipt")
+            operation_id = f"{uid}/agent/{receipt[1]}" if receipt and receipt[1] else None
+            with cost.operation(operation_id):
+                if book["thread_id"] not in self._threads.values():
+                    self._record_message_costs(result.get("messages", []), book["thread_id"])
+                    return self._degraded("会话已更新，旧回复已丢弃。")
+                return await self._finish_run(result, uid, book["thread_id"], receipt)
         finally:
             _allow_search.reset(search_token)
             self._busy.release()
@@ -834,11 +954,24 @@ class AgentRuntime:
             "wall_clock_seconds": WALL_CLOCK_SECONDS,
         }
 
+    def thread_key(self, uid: str, session_id: str) -> str:
+        with self._lock:
+            return self._threads.setdefault((uid, session_id), uuid.uuid4().hex)
+
+    def invalidate(self, uid: str, session_id: str | None = None) -> None:
+        with self._lock:
+            stale = {self._threads.pop(key) for key in list(self._threads)
+                     if key[0] == uid and (session_id is None or key[1] == session_id)}
+            if session_id is not None:
+                stale.add(f"{uid}:{session_id}")
+            for approval, book in list(self._pending.items()):
+                if book["uid"] == uid and (session_id is None or book["thread_id"] in stale):
+                    self._pending.pop(approval, None)
+                    self._pending_by_thread.pop(book["thread_id"], None)
+
     async def reset_session(self, session_id: str, uid: str) -> dict:
-        thread_id = f"{uid}:{session_id}"
-        # 未决审批先按默认拒绝清账，再丢 thread（内存 checkpointer 无需显式删）
-        await self._expire_stale(thread_id)
-        self._pending_by_thread.pop(thread_id, None)
+        thread_id = self.thread_key(uid, session_id)
+        self.invalidate(uid, session_id)
         _audit("session_reset", thread_id=thread_id)
         return {"reset": True, "thread_id": thread_id}
 

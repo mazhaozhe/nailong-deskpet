@@ -78,16 +78,19 @@ def test_background_motion_is_not_an_instruction(text):
 
 @pytest.mark.parametrize("tail", ["另外两箱留在原处", "别通知仓库，也不用联系经理"])
 def test_document_join_uses_block_identity_rather_than_title_equality(tail):
+    """Historical reconciliation contract. Current API routing is covered in test_v3_routes."""
     from dataclasses import replace
-    from apps.deskpet.backend.notice_document_agent import DocumentCandidate, DocumentReview, ReviewedCandidate
-    from apps.deskpet.backend.notice_document_service import _complete_items
+    from apps.deskpet.backend.notice_document_agent import DocumentCandidate, ReviewedCandidate, reconcile_tasks
+    from apps.deskpet.backend.notice_document_service import _checklist, _local_items
 
     action = "你只帮我把条纹箱搬到北门"
     text = action + "，" + tail + "。"
     block = DocumentCandidate("1", text, "other", "第1页", text)
     entry = replace(block, text="明早路过的时候，把条纹箱搬到北门", evidence=action)
     item = ReviewedCandidate(entry, (block,), None, False, True, time_hint="明早路过的时候", model_id="m1")
-    result, added, ids, _ = _complete_items([block], {}, None, DocumentReview([item], used_agent=True))
+    local = _local_items([block], {}, None)
+    merged, added = reconcile_tasks([item], local, [block])
+    result, ids = _checklist(merged), [row.model_id for row in merged]
     assert ids == ["m1"] and added == 0
     assert result.items[0].time_hint == "明早路过的时候"
     assert tail in result.items[0].text

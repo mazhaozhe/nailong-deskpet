@@ -7,14 +7,13 @@
 会话 3：新增 POST /chat 自由闲聊（覆盖交接卡 §2.7「不做通用问答」，依据
         11/7 10:49 用户明确要求）。仍是单次 gateway.invoke() + 固定 schema
         + 工具表 0 + 不联网；短期记忆在 chat_memory 的进程内会话表，
-        长期记忆只读本机 growth/todos（按 X-User-Id 隔离）。
+        本机事实按需读取，明示偏好由本机命令维护（按 X-User-Id 隔离）。
 会话 5：内置小游戏（前端 + 后端）整体下架，改为「桌宠拟人表现层」；
         游戏记忆表与闲聊里的游戏事实一并移除（代码层清理，数据层不动）。
 
 安全硬约束（brief 第七节 · v6.1 单机 exe 口径）：
     - 前端只调本文件路由，永不直连模型 API
-    - 工具表收敛到 0 个：不构造 ReAct Agent、不注册任何工具，
-      run_shell 从源头不进进程（也不 import apps.agent.tools.*/infrastructure.retrieval.rag）
+    - 普通聊天不注册工具。完整 Agent 由独立模式和审批链路控制。
     - 使用者自填 Key、safeStorage 加密存 userData（明文不进渲染进程/日志/exe 包）；
       三态开关（关/自动/开）全局生效，状态存用户数据目录 settings.json
     - 本地单次与每日成本上限（超限自动降级并显示原因）；
@@ -40,21 +39,20 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from apps.deskpet.backend import capabilities, clock, cost, settings, storage
-from apps.deskpet.backend import agent_runtime, chat_memory, chat_rules
+from apps.deskpet.backend import agent_runtime, chat_memory, chat_preferences, chat_rules
+from apps.deskpet.backend import chat_delivery_v3 as delivery
 from apps.deskpet.backend.deps import get_conn
 from apps.deskpet.backend.growth import build_catchup
 from apps.deskpet.backend.llm import gateway
 from apps.deskpet.backend.models import (
     ChatReply,
     GrowthState,
-    NoticeParseResult,
     TaskQAAnswer,
     TodoStatus,
     VoiceParseResult,
 )
 from apps.deskpet.backend.prompts import (
     free_chat as prompt_free_chat,
-    notice_to_checklist,
     task_qa as prompt_task_qa,
     voice_to_todo,
 )
@@ -205,41 +203,11 @@ async def parse_notice(req: NoticeParseRequest,
         前端不得渲染成报错。
     桌面端核对各事项的日期后，在确认请求中逐条回传。
     """
-    from apps.deskpet.backend.notice_rules import parse_notice_by_rules
+    from apps.deskpet.backend.notice_document_service import review_pasted_notice
 
-    from apps.deskpet.backend.notice_actions import normalize_pasted_prose
-    text = normalize_pasted_prose(req.notice_text)
-    if req.mode == "agent":
-        from apps.deskpet.backend.notice_document_service import review_pasted_notice
-
-        return await review_pasted_notice(text, agent_enabled=agent_runtime.AgentRuntime.get_mode())
-
-    from apps.deskpet.backend.notice_projection import project
-    now = clock.real_now()
-    now_iso = clock.to_iso(now)
-    out = await gateway.invoke(
-        schema=NoticeParseResult,
-        messages=notice_to_checklist.build_messages(text, now_iso),
-        route="notice/parse", capability="parse_notice",
-        prefer_manual=req.use_v4_pro)
-    if out.data is not None:
-        from apps.deskpet.backend.notice_document_agent import ground_pasted_tasks
-
-        lineage = []
-        data, restored = ground_pasted_tasks(out.data, text, now_iso, lineage=lineage)
-        if out.data.items and not data.items:
-            response = NoticeParseResponse(data=data, mode="rules", degraded=True,
-                                           degrade_reason="模型行动引用核对失败，已保留本地清单")
-        else:
-            response = NoticeParseResponse(data=data, mode="model", degraded=out.degraded,
-                                           extraction_stats={"model_retained": len(data.items) - restored,
-                                                             "rules_added": restored},
-                                           degrade_reason=out.degrade_reason,
-                                           warnings=[f"规则补回 {restored} 项，请核对原文。"] if restored else [])
-        return project(response, now=now, source_text=text, lineage=lineage)
-    response = NoticeParseResponse(data=parse_notice_by_rules(text), mode="rules",
-                                   degraded=True, degrade_reason=out.degrade_reason)
-    return project(response, now=now, source_text=text)
+    return await review_pasted_notice(req.notice_text, mode=req.mode,
+                                      agent_enabled=req.mode == "agent" and agent_runtime.AgentRuntime.get_mode(),
+                                      manual=req.use_v4_pro and req.mode == "standard")
 
 
 @router.post("/notice/document")
@@ -283,6 +251,43 @@ async def parse_notice_document(request: Request, filename: str = Query(min_leng
     except BaseException:
         file.close()
         raise
+
+
+@router.post("/notice/bundle")
+async def parse_notice_bundle(request: Request, mode: Literal["standard", "agent"] = "standard"):
+    """One explicit selection, UTF-8 metadata line followed by the files in order."""
+    import json
+    from .notice_document_service import bundle_events
+    from .notice_documents import DOCUMENT_SUFFIXES
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_NOTICE_UPLOAD_BYTES:
+            raise HTTPException(413, "本次材料超过 50 MB。")
+        body.extend(chunk)
+    try:
+        header_end = body.index(b"\n")
+        meta = json.loads(body[:header_end])
+        text, files = meta["text"], meta["files"]
+        if (meta["version"] != 1 or not isinstance(text, str) or not isinstance(files, list)
+                or not 1 <= len(files) <= 32):
+            raise ValueError
+        parts = []
+        start = header_end + 1
+        for source in files:
+            name, size = source["name"], source["size"]
+            if (not isinstance(name, str) or not 1 <= len(name) <= 255
+                    or re.search(r"[\\/:\x00-\x1f]", name) or Path(name).suffix.lower() not in DOCUMENT_SUFFIXES
+                    or type(size) is not int or size < 0 or start + size > len(body)):
+                raise ValueError
+            parts.append((name, memoryview(body)[start:start + size]))
+            start += size
+        if start != len(body):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(400, "材料清单或大小不符，请重新选择。") from exc
+    enabled = mode == "agent" and agent_runtime.AgentRuntime.get_mode()
+    return StreamingResponse(bundle_events(text, parts, mode, enabled), media_type="application/x-ndjson")
 
 
 @router.post("/notice/confirm", response_model=ChecklistConfirmResponse)
@@ -385,77 +390,95 @@ def _record_chat_reply(conn, user_id: str, text: str | None, request_id: str | N
 @router.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request,
                conn=Depends(get_conn)) -> ChatResponse:
-    """和桌宠自由闲聊。仍是方案 B 的收敛形态，不是完整 Agent。
+    return await delivery.deliver(conn, _uid(request), "chat", req, lambda: _chat_once(req, request, conn))
 
-    链路（唯一一条）：POST /chat → gateway.invoke(schema=ChatReply,
-    route="chat", capability="free_chat") → _structured_call(tool_choice="auto").
-    绝不在这里自己写 with_structured_output：会话 2 那个「思考模式 400」的
-    修复只挂在 gateway 这一条链上，绕过去就会重演
-    「Thinking mode does not support this tool_choice」。
 
-    三种短路（都不烧模型）：
-      1. 空消息 → chat_rules.empty_reply()，200 + source=rule（不 500、不空白）；
-      2. 纯打招呼/道谢 → chat_rules.simple_reply()，按意图回应；
-      3. 模型不可用 → chat_rules.fallback_reply()，degraded=true + 原因。
+async def _chat_once(req, request, conn):
+    """普通聊天通过 conversation 构造原话上下文，网关按 VisibleReply 读取回复和情绪。
 
-    记忆：
-      - 短期：chat_memory.chat_sessions（进程内，按 uid+session 隔离，≤6 轮）；
-      - 长期：chat_memory.collect_facts() 只读 growth/todos，
-        **不写库、不虚构、0 条就如实说 0 条**。
-
-    降级口径：`degraded` 取 out.degraded 而不是写死 False —— ollama-local
-    兜底也会返回 data，但它仍然是降级，必须如实标注（同 task/qa 兜底口径）。
+    空输入、简单问候和本机偏好命令可直接返回。用户明示的偏好按用户与模式隔离。
+    模型可返回带降级标记的有效答复。无可用回复时交给本地规则。
     """
     uid_ = _uid(request)
     session_id = (req.session_id or "").strip()
     text = (req.message or "").strip()
     request_id = str(req.request_id) if req.request_id else None
+    from .chat_story import story_turn
+    prior_story = chat_memory.chat_sessions.story_state(uid_, session_id)
+    if (prior_story or "故事" in text or "接龙" in text) and settings.get_switch() == settings.SWITCH_OFF:
+        scene = story_turn(text, prior_story)
+        if scene:
+            line, next_slot = scene
+            _validate_chat_receipt(conn, uid_, text, request_id)
+            growth = _record_chat_reply(conn, uid_, text, request_id)
+            chat_memory.chat_sessions.append_exchange(uid_, session_id, text, line,
+                                                      private=True, story=next_slot)
+            return ChatResponse(data=ChatReply(reply=line, mood="playful" if next_slot else "calm"),
+                                history_safe=False, story_active=bool(next_slot), growth=growth,
+                                source="rule", source_detail="本机故事接龙")
+    local = chat_preferences.handle(conn, uid_, "chat", session_id, text, request_id)
+    if prior_story or local is not None:
+        chat_memory.chat_sessions.interrupt(uid_, session_id)
+    if local is not None:
+        if chat_preferences._command(text)[0] in {"forget", "save", "clear"}:
+            chat_memory.chat_sessions.invalidate(uid_)
+        return ChatResponse(data=ChatReply(reply=local), source="rule", local_only=True,
+                            source_detail="本机偏好，未调用模型")
+    epoch, style = chat_preferences.context(conn, uid_, "chat")
     if text:
         _validate_chat_receipt(conn, uid_, text, request_id)
-
-    # 长期记忆（只读，按 uid 隔离；每次现读，不缓存跨用户数据）
-    facts = chat_memory.collect_facts(conn, uid_)
 
     # 短期记忆：该 session 首次出现时用前端回传的 history 播种，之后以本表为准
     history = chat_memory.chat_sessions.seed_if_new(
         uid_, session_id,
-        [{"role": turn.role, "content": turn.content} for turn in req.history])
+        list(chat_preferences.conversation_seed(req.history)) if epoch == 0 else [])
 
     if chat_rules.is_empty(text):
         return ChatResponse(
             data=chat_rules.empty_reply(text), degraded=False,
             source="rule", source_detail="空消息：规则提示，未调用模型")
 
-    simple = chat_rules.simple_reply(text, facts)
+    scope = ""
+    simple = chat_rules.simple_reply(text)
     if simple:
         response = ChatResponse(
             data=simple, degraded=False,
             source="rule", source_detail="纯打招呼/道谢：规则回复，零模型调用")
     else:
+        topic = chat_memory.chat_sessions.topic(uid_, session_id, text)
+        last = next((row for row in reversed(history) if row["role"] == "user"), {})
+        previous = last.get("content", "")
+        scope = chat_memory.task_lookup(text, active=last.get("task_context", False))
+        facts = chat_memory.collect_facts(conn, uid_, scope=scope, text=text)
+        facts_block = chat_memory.context_for(text, facts, scope=scope)
         out = await gateway.invoke(
-            schema=ChatReply,
-            messages=prompt_free_chat.build_messages(
-                text,
-                memory_block=chat_memory.render_memory_block(facts),
-                history=history),
+            schema=prompt_free_chat.VisibleReply,
+            messages=prompt_free_chat.conversation(text, facts_block + style, chat_memory.model_history(history), topic),
             route="chat", capability="free_chat")
+        if epoch != chat_preferences.context(conn, uid_, "chat")[0]:
+            return ChatResponse(data=ChatReply(reply="偏好已更新，旧回复已丢弃。"),
+                                source="rule", local_only=True)
         if out.data is not None and out.data.reply.strip():
             response = ChatResponse(
-                data=out.data, degraded=out.degraded,
+                data=ChatReply(reply=out.data.reply, mood=out.data.mood), degraded=out.degraded,
                 degrade_reason=out.degrade_reason, source="model",
                 source_detail=("已降级本地 ollama-local，不是云端模型"
                                if out.degraded else ""))
         else:
-            previous = next((t["content"] for t in reversed(history) if t["role"] == "user"), "")
             response = ChatResponse(
-                data=chat_rules.fallback_reply(text, facts, previous,
-                                               history=[t["content"] for t in history if t["role"] == "user"]),
+                data=chat_rules.fallback_reply(text, facts, previous, scope=scope,
+                                               followup=last.get("followup", ""),
+                                               history=topic + [t["content"] for t in history
+                                                                if t["role"] == "user" and "story" not in t]),
                 degraded=True, degrade_reason=out.degrade_reason or "模型返回空回复，已使用本地规则",
                 source="rule", source_detail="模型不可用：规则兜底，页面不空白")
+        response.history_safe = not (facts_block or response.data.memory_hint)
 
     if response.data.reply.strip():
         response.growth = _record_chat_reply(conn, uid_, text, request_id)
-    chat_memory.chat_sessions.append_exchange(uid_, session_id, text, response.data.reply)
+    chat_memory.chat_sessions.append_exchange(uid_, session_id, text, response.data.reply,
+                                              private=not response.history_safe, task_context=bool(scope),
+                                              followup=response.data._followup)
     return response
 
 
@@ -609,6 +632,10 @@ async def set_model_switch(req: ModelSwitchRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     gateway.reset()  # 懒加载态重置：切「关」后立刻零 import、零调用
+    if state == settings.SWITCH_OFF:
+        agent_runtime.get_runtime().revoke_access()
+    delivery.invalidate_permissions("chat", "agent")
+    chat_memory.chat_sessions.interrupt()
     return {"state": state, "changed": True}
 
 
@@ -642,7 +669,10 @@ async def delete_key() -> dict:
     重启 Python 子进程（旧 Key 只存在于子进程环境变量里，换进程才算彻底
     不残留）。所以本接口只是三步里的第一步，不是全部。
     """
-    return gateway.delete_key()
+    result = gateway.delete_key()
+    agent_runtime.get_runtime().revoke_access()
+    delivery.invalidate_permissions("chat", "agent")
+    return result
 
 
 @router.post("/key/check")
@@ -674,6 +704,8 @@ async def debug_model_calls() -> dict:
 async def agent_mode(req: agent_runtime.AgentModeRequest) -> dict:
     """打开/关闭第四态（叠加开关，不替换三态）。"""
     enabled = agent_runtime.AgentRuntime.set_mode(req.enabled)
+    chat_memory.chat_sessions.interrupt()
+    delivery.invalidate_permissions("agent")
     return {"agent_mode": enabled,
             "note": "已打开：聊天框内发出的消息将走完整 Agent（全工具、需审批、可联网）"
                     if enabled else "已关闭：回到三态主线，Agent 模块立即卸载"}
@@ -682,15 +714,29 @@ async def agent_mode(req: agent_runtime.AgentModeRequest) -> dict:
 @router.post("/agent/chat")
 async def agent_chat(req: agent_runtime.AgentChatRequest,
                      request: Request, conn=Depends(get_conn)) -> dict:
+    return await delivery.deliver(conn, _uid(request), "agent", req, lambda: _agent_once(req, request, conn))
+
+
+async def _agent_once(req, request, conn):
     """发一句给完整 Agent。status: ok | pending_approval | degraded。"""
     uid_ = _uid(request)
     request_id = str(req.request_id) if req.request_id else None
     message = req.message.strip()
+    runtime = agent_runtime.get_runtime()
+    local = chat_preferences.handle(conn, uid_, "agent", req.session_id, message, request_id)
+    if local is not None:
+        if chat_preferences._command(message)[0] in {"forget", "save", "clear"}:
+            runtime.invalidate(uid_)
+        return {"status": "ok", "reply": local, "source": "rule", "local_only": True}
+    epoch, style = chat_preferences.context(conn, uid_, "agent")
     receipt = None
     if message:
         _validate_chat_receipt(conn, uid_, message, request_id)
         receipt = (storage.chat_message_digest(conn, uid_, message), request_id)
-    result = await agent_runtime.get_runtime().chat(uid_, req.session_id, req.message, receipt=receipt)
+    result = await runtime.chat(uid_, req.session_id, req.message, receipt=receipt, style=style)
+    if epoch != chat_preferences.context(conn, uid_, "agent")[0]:
+        runtime.invalidate(uid_)
+        return {"status": "degraded", "degrade_reason": "偏好已更新，旧回复已丢弃。"}
     return _settle_agent_reply(conn, uid_, result)
 
 
@@ -700,8 +746,19 @@ async def agent_approve(req: agent_runtime.AgentApproveRequest,
     """审批决定。decisions 与 action_requests 按下标一一对应；approval_id 一次性。"""
     decisions = [d.type for d in req.decisions]
     uid_ = _uid(request)
-    result = await agent_runtime.get_runtime().approve(uid_, req.approval_id, decisions)
-    return _settle_agent_reply(conn, uid_, result)
+    # Read only the current user's Agent-visible preferences. Never persist
+    # preference text in the approval book or accept it from the client.
+    epoch, style = chat_preferences.context(conn, uid_, "agent")
+    if epoch is None:
+        raise HTTPException(503, "无法核对审批上下文，未恢复执行。")
+    runtime = agent_runtime.get_runtime()
+    with agent_runtime.approval_style(style):
+        result = await runtime.approve(uid_, req.approval_id, decisions)
+    if epoch != chat_preferences.context(conn, uid_, "agent")[0]:
+        return {"status": "degraded", "degrade_reason": "偏好已更新，旧回复已丢弃。"}
+    result = _settle_agent_reply(conn, uid_, result)
+    delivery.settle_approval(conn, uid_, req.approval_id, result)
+    return result
 
 
 def _settle_agent_reply(conn, user_id: str, result: dict) -> dict:
@@ -722,4 +779,5 @@ async def agent_status() -> dict:
 async def agent_reset(req: agent_runtime.AgentResetRequest,
                       request: Request) -> dict:
     """清该 uid+session 的 Agent 会话（未决审批按默认拒绝清账）。"""
+    delivery.forget(_uid(request), "agent")
     return await agent_runtime.get_runtime().reset_session(req.session_id, _uid(request))

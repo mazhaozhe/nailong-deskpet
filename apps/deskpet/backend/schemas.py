@@ -104,6 +104,8 @@ class NoticeTimeFact(BaseModel):
 
 class NoticeItemMeta(BaseModel):
     item_id: str
+    action_key: str | None = None
+    citations: list[dict] = Field(default_factory=list)
     action_text: str
     origin: Literal["rules", "model"]
     time_facts: list[NoticeTimeFact] = Field(default_factory=list)
@@ -115,6 +117,7 @@ class NoticeParseResponse(BaseModel):
     data: NoticeParseResult
     item_meta: list[NoticeItemMeta] = Field(default_factory=list)
     extraction_stats: dict[str, int] = Field(default_factory=dict)
+    extraction_trace: list[dict] = Field(default_factory=list)
     degraded: bool = Field(
         False, description="是否降级（模型不可用/校验失败→规则兜底）")
     degrade_reason: str = Field("", description="降级原因（答辩可讲）")
@@ -234,6 +237,9 @@ class ChatResponse(BaseModel):
     degrade_reason（前端据此标「规则版」，绝不把兜底伪装成模型回复）。
     """
     data: ChatReply
+    local_only: bool = False
+    history_safe: bool = True
+    story_active: bool = False
     growth: GrowthState | None = None
     degraded: bool = False
     degrade_reason: str = ""

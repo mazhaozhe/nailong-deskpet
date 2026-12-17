@@ -81,6 +81,7 @@ class Binding:
     sittings: tuple[str, ...] = ()
     planned: str = ""
     roles: ActionRoles | None = None
+    needs_review: bool = False
 
     def selected_sitting(self, title: str) -> str | None:
         """Only a clock explicitly matched in a verified title selects one occurrence."""

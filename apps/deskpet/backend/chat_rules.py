@@ -7,7 +7,7 @@ import re
 from apps.deskpet.backend.chat_context import RELATION, recall, revised_history
 from apps.deskpet.backend.chat_details import detail_reply
 from apps.deskpet.backend.chat_episode import episode_reply
-from apps.deskpet.backend.chat_memory import MemoryFacts, memory_summary
+from apps.deskpet.backend.chat_memory import MemoryFacts, memory_summary, task_index, task_lookup
 from apps.deskpet.backend.models import ChatReply
 from apps.deskpet.backend.chat_story import forecast_request, story_reply
 
@@ -31,7 +31,8 @@ _SMALL_REPLIES = {
 _LISTEN = re.compile(r"只想有人听|只想被听见|陪陪我|听我说|别(?:再)?(?:劝|追?问|提问|给建议|催)|不太?想再?听建议|只想说说|只想倾诉|想吐槽|别支招|听我(?:讲|念叨)")
 _TIRED = re.compile(r"好累|太累|很累|有点累|累死|疲惫|好困|撑不住")
 _RELIEVED = re.compile(r"(?:没(?:有)?那么|不再|不太|不)(?:难过|紧张|焦虑|害怕|难受|累|想哭)(?:了|$)")
-_ORDINAL = re.compile(r"(?:那|还有|再说说)?第([一二三四五六七八九十]|\d{1,3})(?:件|项|条)(?:待办)?(?:呢|是什么|是啥)?")
+_PAUSE = re.compile(r"^(?:我|现在|今天|先|暂时|有点)*(?:不太?想再?|不|别再?)(?:聊|谈|说)(?:这个|这件事|这些|工作|待办|清单|作业)?(?:了|啦|吧)?$")
+_ADVICE = re.compile(r"^(?:那|我|现在|还是|你|能|可以|想|听听)*(?:给我(?:点|一些)?建议|听听你的建议|帮我想想办法|我该怎么办)(?:了|吗|吧|呢)?$")
 
 
 def normalize(text: str) -> str:
@@ -50,7 +51,7 @@ def empty_reply(text: str) -> ChatReply:
     return ChatReply(reply="嗯？你还没说话呢。想聊什么、或者手上那件事卡在哪，都可以说。")
 
 
-def simple_reply(text: str, facts: MemoryFacts) -> ChatReply | None:
+def simple_reply(text: str, facts: MemoryFacts | None = None) -> ChatReply | None:
     match = _SMALL_TALK.fullmatch(normalize(text))
     if not match:
         return None
@@ -59,7 +60,13 @@ def simple_reply(text: str, facts: MemoryFacts) -> ChatReply | None:
         return ChatReply(reply=reply, mood=mood)
     greeting = match["hello"]
     opening = f"{greeting}，我在呢。" if greeting.endswith(("好", "安")) or greeting == "早" else "我在呢。"
-    return ChatReply(reply=f"{opening}今天想聊点什么？", mood="cheer")
+    return _question("topic", f"{opening}今天想聊点什么？", "cheer")
+
+
+def _question(kind: str, reply: str, mood="calm") -> ChatReply:
+    response = ChatReply(reply=reply, mood=mood)
+    response._followup = kind
+    return response
 
 
 def feeling_reply(text: str, previous: str = "") -> ChatReply | None:
@@ -75,17 +82,17 @@ def feeling_reply(text: str, previous: str = "") -> ChatReply | None:
     if _LISTEN.search(previous) and re.search(r"累|难过|委屈|想哭|难受|焦虑|害怕|紧张|心烦", text):
         return ChatReply(reply="我听着呢。你慢慢说就好。", mood="concerned")
     if re.search(r"难过|难受|想哭|不开心|不太开心|心情不好|我不好|委屈|好烦", text):
-        return ChatReply(reply="听起来挺不好受的。发生什么了？我在听。", mood="concerned")
+        return _question("hurt", "听起来挺不好受的。发生什么了？我在听。", "concerned")
     if _TIRED.search(text):
         if _TIRED.search(previous):
             return ChatReply(reply="感觉你真是累坏了。我陪你安静坐会儿。")
-        return ChatReply(reply="累了就先歇会儿吧。今天哪件事最耗神？", mood="concerned")
+        return _question("strain", "累了就先歇会儿吧。今天哪件事最耗神？", "concerned")
     if re.search(r"焦虑|紧张|有点慌|压力好大|害怕", text):
-        return ChatReply(reply="心里绷得紧吧。最让你放不下的是哪件事？", mood="concerned")
+        return _question("worry", "心里绷得紧吧。最让你放不下的是哪件事？", "concerned")
     if re.search(r"终于(?:搞定|做完|完成|通过|过了)|我做到了|成功了|通过了$", text):
-        return ChatReply(reply="终于拿下了！最难的那一步，你是怎么过的？", mood="proud")
+        return _question("method", "终于拿下了！最难的那一步，你是怎么过的？", "proud")
     if re.search(r"好开心|太开心|真开心|好耶|太棒了|好消息", text):
-        return ChatReply(reply="嘿，我也跟着高兴起来了！快讲讲。", mood="cheer")
+        return _question("joy", "嘿，我也跟着高兴起来了！快讲讲。", "cheer")
     return None
 
 
@@ -155,6 +162,14 @@ def _conversation(text, history):
     """Resolve only user statements in the already bounded session window."""
     compact = normalize(text)
     previous = history[-1] if history else ""
+    if _PAUSE.fullmatch(compact):
+        return ChatReply(reply="好，咱们先停在这儿。")
+    if _ADVICE.fullmatch(compact):
+        return ChatReply(reply="先挑一件自己能决定的小事，想想下一步怎么做。其他的可以晚点再管。", mood="encourage")
+    if report := re.match(r"^我?(姐姐|妹妹|妈妈|弟弟|哥哥|同事|朋友|同学)说([她他])[^，。！？]*?(?:难过|委屈|焦虑|很累|好累)[了。！]?$", text):
+        return ChatReply(reply=f"听起来{report[2]}这阵子挺不容易的。", mood="concerned")
+    if _PAUSE.fullmatch(normalize(previous)) and re.search(r"委屈|难过|累|想哭|紧张|心烦", compact):
+        return ChatReply(reply="嗯，我在这儿陪你。", mood="concerned")
     if mark := re.search(r"(?:^|[，,。])(?:这(?:一)?(?:次|轮))?只回(?:复)?(?:一个)?(句号|省略号|问号|感叹号)[。！!]?$", text):
         return ChatReply(reply=_PUNCTUATION[mark[1]])
     if re.search(r"不想.*提醒我|别一直提|不要再提", compact):
@@ -249,11 +264,64 @@ def _conversation(text, history):
     return None
 
 
-def fallback_reply(text: str, facts: MemoryFacts, previous: str = "", *, history=()) -> ChatReply:
+_ASK_CHOICE = re.compile(
+    r"(?:请|你|请你)?(?:先|再)?问我(?:一下)?(想不想|要不要|愿不愿意)([\w·]{2,24}?)(?:吧)?[。！!？?]*")
+
+
+def _choice_turn(text, previous, followup):
+    """Only a question we actually asked can supply a missing complement."""
+    if asked := _ASK_CHOICE.fullmatch(text):
+        return _question("choice", f"你{asked[1]}{asked[2]}？")
+    if followup != "choice" or not (asked := _ASK_CHOICE.fullmatch(previous)):
+        return None
+    answer = text.rstrip("。！!")
+    verb = asked[1].split("不")[1]
+    if answer in ("不", "不" + verb):
+        return ChatReply(reply=f"好，那就先不{asked[2]}了。")
+    if answer == verb:
+        return ChatReply(reply=f"嗯，你{verb}{asked[2]}呀。", mood="cheer")
+    return None
+
+
+_ANSWERS = {
+    "topic": ("那就聊聊{}吧，我听着呢。", "calm"),
+    "strain": ("原来是{}，难怪你累了。先缓口气吧。", "concerned"),
+    "worry": ("你在担心{}啊。咱们慢慢说。", "concerned"),
+    "hurt": ("是{}这件事让你不好受啊。我在听。", "concerned"),
+    "joy": ("原来是{}的好消息！我也替你开心。", "cheer"),
+    "method": ("原来是这么过来的呀，{}。这一步挺不容易的。", "proud"),
+}
+
+
+def _answer_slot(text: str, followup: str) -> ChatReply | None:
+    # A server-issued question accepts one short answer. Only an explicit
+    # self-correction can replace it on the next turn.
+    kind = followup.removeprefix("answered:")
+    if kind not in _ANSWERS:
+        return None
+    correction = re.fullmatch(r"(?:我)?(?:说错了|更正一下|不对)[，, ]*(?:是)?(.+)", text)
+    if not correction and kind != followup:
+        return None
+    value = (correction[1] if correction else text).rstrip("。！!")
+    if not re.fullmatch(r"[\w· ]{2,24}", value) or re.search(
+            r"^(?:不|没|换|别|先|算了|其他|你)|什么|怎么|为什么|[吗呢]$|话题|待办|提醒|批准|打开", value):
+        return None
+    template, mood = _ANSWERS[kind]
+    return _question("answered:" + kind, template.format(value), mood)
+
+
+def fallback_reply(text: str, facts: MemoryFacts, previous: str = "", *, history=(),
+                   scope: str | None = None, followup: str = "") -> ChatReply:
     """只生成对话内容，技术原因通过接口的 degrade_reason 单独显示。"""
-    reply = _conversation(text, history or ([previous] if previous else []))
-    if reply:
-        return reply
+    if scope is None:
+        scope = task_lookup(text, previous)
+    if not scope:
+        if choice := _choice_turn(text, previous, followup):
+            return choice
+        reply = _conversation(text, history or ([previous] if previous else []))
+        if reply:
+            return reply
+    original = text
     text = normalize(text)
     previous = normalize(previous)
     if re.search(r"别(?:再)?提醒|不想(?:聊|谈|听|提)(?:待办|清单|工作|作业)|聊点别的", text):
@@ -262,25 +330,32 @@ def fallback_reply(text: str, facts: MemoryFacts, previous: str = "", *, history
         return feeling_reply(text)
     if re.search(r"(?:我们|咱们|和你|跟你)(?:已经)?认识(?:了)?(?:多久|几天|多少天)", text):
         return ChatReply(reply=f"今天是咱们认识的第 {facts.days_known} 天啦。", mood="cheer", memory_hint="相识天数")
-    ordinal = _ORDINAL.fullmatch(text)
-    if ordinal and ("待办" in text or _ORDINAL.fullmatch(previous) or re.search(r"待办|清单|还有几件|截止|任务", previous)):
-        number = ordinal[1]
-        index = int(number) if number.isdecimal() else "一二三四五六七八九十".index(number) + 1
-        if 1 <= index <= len(facts.pending):
-            when = facts.pending_times[index - 1] if index <= len(facts.pending_times) else ""
+    if scope == "ordinal":
+        index = task_index(original)
+        if entry := facts.item(index):
+            title, when = entry
             suffix = f"，截止 {when}" if when else ""
-            return ChatReply(reply=f"第 {index} 件是「{facts.pending[index - 1]}」{suffix}。", memory_hint="未完成待办")
+            return ChatReply(reply=f"第 {index} 件是「{title}」{suffix}。", memory_hint="未完成待办")
         if index > facts.pending_count or not index:
             return ChatReply(reply=f"清单里一共还有 {facts.pending_count} 件。", memory_hint="清单")
         return ChatReply(reply=f"我这边只看到前 {len(facts.pending)} 件的标题，后面的要在待办页看。")
-    if re.search(r"先做|先干|先从|最急|先办|哪件(?!衣服)|截止|最紧(?!张)|快到期", text):
+    if scope == "priority":
         if facts.nearest_deadline:
             return ChatReply(reply=f"清单里截止最早的是{facts.nearest_deadline}。", memory_hint="最近截止")
         if facts.pending_count:
             return ChatReply(reply=f"清单里没写截止时间。可以先从「{facts.pending[0]}」开始。",
                              mood="encourage", memory_hint="未完成待办")
         return ChatReply(reply="清单是空的，眼下没有要赶的事。", memory_hint="空清单")
-    if re.search(r"待办|清单|还有几件|还剩多少", text):
+    if scope == "count":
+        return ChatReply(reply=f"清单里还有 {facts.pending_count} 件。", memory_hint="待办数量")
+    if re.search(r"待办|清单", text) and (feeling := feeling_reply(text, previous)):
+        return feeling
+    if scope == "list":
         return ChatReply(reply=f"{memory_summary(facts)}。", memory_hint="清单")
-    return feeling_reply(text, previous) or ChatReply(
-        reply="这句我没太听明白，能换个说法吗？")
+    if feeling := feeling_reply(text, previous):
+        return feeling
+    if answer := _answer_slot(original, followup):
+        return answer
+    if followup == "clarify":
+        return _question("clarify", "我还没弄清你指的是什么，先不猜了。")
+    return _question("clarify", "这句我没太听明白，能换个说法吗？")

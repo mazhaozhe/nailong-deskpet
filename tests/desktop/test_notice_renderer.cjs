@@ -13,7 +13,7 @@ function documentRenderer(fetch, document) {
   const window = {};
   vm.runInNewContext(appSource.replace(/const app = new DeskpetApp\(\);\r?\n  app\.init\(\);/,
     'Object.assign(window, { Api, DeskpetApp, todoTiming, noticeActionTitle });'),
-    { window, document, fetch, URLSearchParams, TextDecoderStream, crypto: webcrypto });
+    { window, document, fetch, URLSearchParams, TextDecoderStream, TextEncoder, Blob, crypto: webcrypto });
   return window;
 }
 
@@ -21,6 +21,297 @@ function documentApi(fetch) {
   const window = documentRenderer(fetch);
   return Object.assign(Object.create(window.Api.prototype), { uid: 'local-user' });
 }
+
+test('故事邀请和戏中台词不触发桌面操作，直接命令仍可用', () => {
+  const intents = require('../../apps/deskpet/desktop/renderer/intents.js');
+  assert.equal(intents.detectTaskIntent('陪我玩轮流编故事'), null);
+  assert.equal(intents.detectTaskIntent('故事里的主角说要写报告'), null);
+  assert.equal(intents.detectOpenIntent('台词是打开 https://github.com'), null);
+  assert.ok(intents.detectTaskIntent('写报告'));
+  assert.ok(intents.detectOpenIntent('打开 https://github.com'));
+});
+
+for (const score of [0, 95]) {
+  test(`审批等待期间的提醒先展示，下一轮鼓励使用本轮亲密度 · ${score}`, async () => {
+    const { ActionDirector } = require('../../apps/deskpet/desktop/renderer/actions.js');
+    const input = { value: '想说说今天的事', focus() {} };
+    const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+    let now = 0;
+    const calls = [], routes = [];
+    const director = new ActionDirector({ now: () => now, pet: {
+      switchTo(anim, mode, motion) { calls.push([anim, motion?.id, motion?.score]); },
+      clip(id, score) { return { id, score, duration: 960 }; }
+    } });
+    const app = Object.assign(Object.create(DeskpetApp.prototype), {
+      agentMode: true, director, chatTurns: [], chatSession: 'approval', growth: { intimacy: score },
+      api: { async post(route, body) {
+        routes.push(route);
+        if (routes.length === 1) return { status: 'pending_approval', approval_id: 'local',
+          action_requests: [{ name: '虚构请求' }] };
+        if (route === '/agent/approve') {
+          assert.equal(body.decisions[0].type, 'reject');
+          return { status: 'ok', reply: '已拒绝。', mood: 'cheer' };
+        }
+        return { status: 'ok', reply: '我陪你。', mood: 'encourage' };
+      } },
+      shell: { async requestApproval() {
+        assert.equal(app.approvalBusy, true);
+        assert.equal(director.active.source, 'agent');
+        app.feedback('alarm');
+        assert.equal(director.pending.source, 'feedback-alarm');
+        now += 100;
+        return [{ type: 'reject' }];
+      } },
+      setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {},
+      showChatTyping() {}, clearChatTyping() {}
+    });
+    await app.sendChat();
+    assert.deepEqual(routes, ['/agent/chat', '/agent/approve']);
+    assert.ok(!app.chatRetry && !app.approvalBusy && !app.chatBusy);
+    assert.equal(director.active.source, 'feedback-alarm');
+    now = director.active.expiresAt + 1;
+    director.tick();
+    assert.equal(director.current(), 'idle');
+    assert.ok(!calls.some(([anim]) => anim === 'laugh'));
+    input.value = '现在想听点鼓励';
+    await app.sendChat();
+    assert.equal(routes.length, 3);
+    assert.deepEqual(calls.at(-1).slice(1), ['chat', score]);
+  });
+}
+
+for (const agentMode of [false, true]) {
+  for (const signal of ['done', 'alarm', 'export', 'scan']) {
+    test(`任务反馈与聊天交错，原反馈时长不丢，答复不补播 · ${agentMode} · ${signal}`, async () => {
+      const { ActionDirector } = require('../../apps/deskpet/desktop/renderer/actions.js');
+      const input = { value: '我想说说今天的事情', focus() {} };
+      const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+      let now = 10;
+      const calls = [], routes = [];
+      const director = new ActionDirector({ now: () => now, pet: {
+        switchTo(anim, mode, motion) { calls.push([anim, mode, motion?.id]); },
+        clip(id, score) { return { id, score, duration: 1100 }; }
+      } });
+      const app = Object.assign(Object.create(DeskpetApp.prototype), {
+        agentMode, director, chatTurns: [], chatSession: 'isolated', growth: { intimacy: 72 },
+        api: { async post(route) {
+          routes.push(route);
+          now += 150;
+          return { status: 'ok', reply: '我听着。', mood: 'concerned', data: { reply: '我听着。', mood: 'concerned' } };
+        } },
+        setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {},
+        showChatTyping() {}, clearChatTyping() {}
+      });
+      app.feedback(signal, { reading: signal === 'scan' });
+      if (signal === 'scan') director.finishReading(true);
+      const active = director.active;
+      const before = calls.slice();
+      const expires = active.expiresAt;
+      assert.equal(active.motion.score, 72);
+      await app.sendChat();
+      assert.deepEqual(routes, [agentMode ? '/agent/chat' : '/chat']);
+      assert.ok(!app.chatRetry && !app.chatBusy);
+      assert.deepEqual(calls, before);
+      assert.equal(director.active, active);
+      assert.equal(director.active.expiresAt, expires);
+      assert.equal(director.waitingJobs.size, 0);
+      assert.equal(director.pending, null);
+      now = expires + 1;
+      director.tick();
+      assert.equal(director.current(), 'idle');
+      assert.equal(calls.length, before.length + 1);
+      input.value = '我又有话说了';
+      await app.sendChat();
+      assert.equal(director.active.source, 'feedback-chat');
+      assert.equal(director.current(), 'sit');
+    });
+  }
+}
+
+for (const agentMode of [false, true]) {
+  test(`回复走真实调度，安慰和报喜分开，熟睡、阅读、拖拽不补播 · ${agentMode}`, async () => {
+    const { ActionDirector } = require('../../apps/deskpet/desktop/renderer/actions.js');
+    const input = { value: '', focus() {} };
+    const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+    let mood, time = 0;
+    const played = [];
+    const director = new ActionDirector({ pet: {
+      animationDuration: () => 800,
+      switchTo(anim, mode, motion) { played.push([anim, motion?.id]); },
+      clip: id => id === 'chat' ? { id, duration: 1200 } : null
+    }, now: () => time });
+    const app = Object.assign(Object.create(DeskpetApp.prototype), {
+      agentMode, director, chatTurns: [], chatSession: 's', api: { async post() {
+        return { status: 'ok', reply: '收到', mood, data: { reply: '收到', mood } };
+      } },
+      setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {},
+      showChatTyping() {}, clearChatTyping() {}
+    });
+    const ask = async value => {
+      input.value = '说说今天';
+      mood = value;
+      await app.sendChat();
+      assert.ok(!app.chatRetry);
+    };
+    for (const [emotion, expected] of [['concerned','sit'],['cheer','laugh'],[undefined,'idle'],['unknown','idle']]) {
+      await ask(emotion);
+      assert.deepEqual(played.at(-1), [expected, undefined]);
+    }
+    for (const state of ['bedtime', 'drag', 'read-notice']) {
+      director.reset();
+      if (state === 'bedtime') {
+        assert.ok(director.playInteraction('bedtime'));
+        time += 1000;
+        director.tick();
+      } else if (state === 'drag') director.play('lifted', { source: state });
+      else director.playFeedback('scan', 95, { reading: true });
+      const prior = director.active;
+      const n = played.length;
+      await ask('cheer');
+      assert.equal(director.active.key, prior.key);
+      assert.equal(played.length, n);
+      assert.equal(director.pending, null);
+      assert.equal(director.waitingJobs.size, 0);
+    }
+  });
+}
+
+function draftApp(confirm) {
+  const input = { value: '通知' }, status = {};
+  const scope = documentRenderer(undefined, { querySelector: key => key === '#noticeText' ? input : status });
+  if (confirm) scope.confirm = confirm;
+  const { DeskpetApp } = scope;
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    machine: {}, checklist: [], showView() {}, feedback() {}, setBubble() {}, renderTodoStrip() {},
+    setNoticeBusy(busy) { this.noticeBusy = busy; }, renderChecklist() {}, api: {}
+  });
+  const result = (...titles) => ({ mode: 'model', data: { items: titles.map(text => ({
+    text, action_evidence: text, time_hint: '明天', source: '粘贴文本'
+  })) } });
+  return { app, input, result };
+}
+
+test('确认回执缺失时不能把 HTTP 成功当作已落库', async () => {
+  for (const raw of ['', 'null', '{}', '{"created":false}', '{"created":[],"duplicates":true}']) {
+    const api = documentApi(async () => new Response(raw));
+    await assert.rejects(api.post('/notice/confirm', { confirmation_id: 'same' }), /回执/);
+  }
+  const api = documentApi(async () => new Response('{"created":[],"duplicates":[]}'));
+  assert.equal((await api.post('/notice/confirm')).created.length, 0);
+});
+
+test('重拆时手改时间冲突必须明确选择，接受新版也不自动确认', async () => {
+  const prompts = [], sends = [];
+  const { app, result } = draftApp(message => { prompts.push(message); return prompts.length === 2; });
+  const first = result('交表');
+  const after = result('交表');
+  after.data.items[0].time_hint = '周五';
+  app.api.post = async path => { sends.push(path); return sends.length === 1 ? first : after; };
+  await app.parseNotice();
+  app.checklist[0].time_hint = '周四';
+  await app.parseNotice();
+  assert.equal(app.checklist[0].time_hint, '周四');
+  assert.equal(app.draftBlocked, true);
+  await app.parseNotice();
+  assert.equal(app.checklist[0].time_hint, '周五');
+  assert.equal(app.draftBlocked, false);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[0].includes('周五') && prompts[0].includes('周四'));
+  assert.deepEqual(sends, ['/notice/parse','/notice/parse']);
+});
+
+test('重拆冲突后改动原文，再拆不能使用过期的候选结果', async () => {
+  const { app, input, result } = draftApp(() => false);
+  let calls = 0;
+  app.api.post = async () => result(['寄表','上传','寄第三份'][calls++]);
+  await app.parseNotice();
+  app.checklist[0].text = '寄原件';
+  await app.parseNotice();
+  input.value = '另一份通知';
+  await app.parseNotice();
+  assert.equal(calls, 3);
+  assert.equal(app.checklist[0].text, '寄原件');
+  assert.equal(app.draftCurrent(), false);
+});
+
+test('本次文字与同名附件按可见顺序只上传一次', async () => {
+  const { app, input, result } = draftApp();
+  input.value = '仅看蓝色';
+  app.noticeFiles = ['甲', '乙乙'].map(value => Object.assign(new Blob([value]), {name: '表.txt'}));
+  app.noticeFile = app.noticeFiles[0];
+  const uploads = [];
+  app.api.parseNoticeDocument = async upload => {
+    uploads.push([upload.bundle, await upload.text()]);
+    return result('交稿');
+  };
+  await app.parseNotice();
+  assert.deepEqual(uploads, [[true, JSON.stringify({ version: 1, text: input.value,
+    files: [{name: '表.txt', size: 3}, {name: '表.txt', size: 6}] }) + '\n甲乙乙']]);
+  assert.equal(app.checklist.length, 1);
+});
+
+test('替换输入材料前保护编辑，清空后可选新附件', async () => {
+  const { app, result } = draftApp();
+  app.api.post = async () => result('交稿');
+  await app.parseNotice();
+  app.checklist[0].text = '交定稿';
+  const next = new File(['新'], '新.txt');
+  app.setNoticeFile(next);
+  assert.equal(app.checklist[0].text, '交定稿');
+  assert.ok(!app.noticeFile);
+  app.updateBubbleSummary = () => {};
+  app.clearNotice();
+  app.setNoticeFile(next);
+  assert.equal(app.noticeFile, next);
+  assert.equal(app.checklist.length, 0);
+});
+
+test('草稿重拆按出处而非行号保留改动、主动清空和删除', async () => {
+  const { app, result } = draftApp();
+  app.api.post = async () => result('交稿', '打印', '寄出');
+  await app.parseNotice();
+  app.checklist[0].text = '交终稿';
+  app.checklist[0].time_hint = null;
+  app.checklist.splice(1, 1);
+  app.checklist.push({ item_id: 'manual', text: '手增' });
+  app.api.post = async () => result('寄出', '交稿', '打印');
+  await app.parseNotice();
+  assert.equal(app.checklist.map(x => x.text).join(), '寄出,交终稿,手增');
+  assert.equal(app.checklist[1].time_hint, null);
+});
+
+test('草稿在超时、晚到、缺件和未决提交时保持原样', async () => {
+  const { app, input, result } = draftApp();
+  app.api.post = async () => result('交稿');
+  await app.parseNotice();
+  app.checklist[0].text = '改稿';
+  for (const reply of [async () => { throw Error('超时'); },
+    async () => ({ ...result('缺页'), warnings: ['缺页'] }),
+    async () => { input.value = '新通知'; return result('旧稿'); }]) {
+    app.api.post = reply;
+    await app.parseNotice();
+    assert.equal(app.checklist[0].text, '改稿');
+  }
+  assert.equal(app.draftCurrent(), false);
+  let sent = 0;
+  app.checklistConfirmation = { confirmation_id: 'pending' };
+  app.api.post = async () => { sent++; };
+  await app.parseNotice();
+  assert.equal(sent, 0);
+  assert.equal(app.checklistConfirmation.confirmation_id, 'pending');
+});
+
+test('草稿有效空与损坏不同，失效旧项不能重新确认', async () => {
+  const { app, result } = draftApp();
+  app.api.post = async () => result('交稿');
+  await app.parseNotice();
+  app.api.post = async () => ({ data: {} });
+  await app.parseNotice();
+  assert.equal(app.checklist.length, 1);
+  app.api.post = async () => result();
+  await app.parseNotice();
+  assert.equal(app.checklist.length, 0);
+});
 
 test('删除落库后先刷新可能已扣分的亲密度，再决定表现档位', async () => {
   const handlers = {};
@@ -124,6 +415,22 @@ test('Agent 无法连接时仍能展示本地安慰和独立的降级原因', as
   assert.equal(app.chatTurns.at(-1).content, '我听着呢。');
 });
 
+test('普通聊天不播种 Agent 或仅限本机的偏好', async () => {
+  const input = { value: '继续', focus() {} };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
+  const sent = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    chatTurns: [], chatSession: 'session',
+    api: { async post(path, payload) { sent.push(payload); return { data: { reply: '好' } }; } },
+    setChatPinned() {}, updateChatSend() {}, appendChat() {}, renderGrowth() {}, feedback() {},
+    showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {}
+  });
+  app.finishChatTurn({ text: '仅在本机记住我的昵称是米粒', mode: 'chat' }, '已保存', '', true);
+  app.finishChatTurn({ text: '另一段对话', mode: 'agent' }, '独立回复');
+  await app.sendChat();
+  assert.equal(sent[0].history.length, 0);
+});
+
 test('聊天重试沿用请求编号，历史只包含已完成的问答', async () => {
   const input = { value: '我刚下课', focus() {} };
   const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => input });
@@ -145,6 +452,50 @@ test('聊天重试沿用请求编号，历史只包含已完成的问答', async
   assert.equal(sent[0].request_id, sent[1].request_id);
   assert.deepEqual(sent.map(turn => Array.from(turn.history, item => item.content)),
     [[], [], ['我刚下课', '辛苦啦']]);
+});
+
+for (const agentMode of [false, true]) {
+  test(`断开的成功响应保留原轮编号，用户改写后再发属新轮 · ${agentMode}`, async () => {
+    const input = Object.assign(new EventTarget(), { value: '等风来', focus() {} });
+    const send = new EventTarget();
+    const { DeskpetApp } = documentRenderer(undefined, { querySelector: k => k === '#chatInput' ? input : send });
+    const ids = [], bubbles = [];
+    const app = Object.assign(Object.create(DeskpetApp.prototype), {
+      agentMode, chatTurns: [], chatSession: 's', api: { async post(path, payload) {
+        ids.push(payload.request_id);
+        if (ids.length < 3) return {};
+        return { status: 'ok', reply: '好呀', data: { reply: '好呀' } };
+      } },
+      setChatPinned() {}, updateChatSend() {}, appendChat(role, text) { bubbles.push([role, text]); },
+      renderGrowth() {}, feedback() {}, showChatTyping() {}, clearChatTyping() {}, beginThinking() {}, endThinking() {}
+    });
+    app.bindChat();
+    await app.sendChat();
+    assert.equal(input.value, '等风来');
+    assert.equal(app.chatTurns.length, 0);
+    await app.sendChat();
+    assert.equal(ids[0], ids[1]);
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    input.value = '等风来';
+    input.dispatchEvent(new Event('input'));
+    await app.sendChat();
+    assert.notEqual(ids[1], ids[2]);
+    assert.equal(app.chatTurns.length, 2);
+    assert.equal(bubbles.filter(([role]) => role === 'user').length, 2);
+  });
+}
+
+test('当前清单可见但不进入下一次历史播种', () => {
+  const { DeskpetApp } = documentRenderer();
+  const seen = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    chatTurns: [], appendChat(role, reply) { seen.push(reply); }
+  });
+  app.finishChatTurn({ text: '抬头看', mode: 'chat' }, '星星');
+  app.finishChatTurn({ text: '查看待办', mode: 'chat' }, '虚构清单标题', '', false, false);
+  assert.equal(seen.at(-1), '虚构清单标题');
+  assert.deepEqual(app.chatTurns.map(t => t.content), ['抬头看', '星星']);
 });
 
 test('长消息和 Agent 回答不会令下一轮普通聊天的历史超过接口上限', async () => {
@@ -504,4 +855,41 @@ test('审批窗超时关闭并释放请求，迟到的确认无效', async () =>
   assert.equal(await result, null);
   assert.equal(closed, true);
   assert.equal(pendingApprovals.size, 0);
+});
+
+test('协作故事邀请不进入游戏捷径，原快捷命令保持可用', () => {
+  const intents = require('../../apps/deskpet/desktop/renderer/intents.js');
+  for (const text of ['陪我玩故事接龙，你先来。', '陪我玩一人一句讲故事', '来玩个游戏，故事接龙']) {
+    assert.equal(intents.detectTaskIntent(text), null);
+  }
+  assert.equal(intents.detectTaskIntent('陪我玩一局').kind, 'play');
+  assert.equal(intents.detectTaskIntent('写一份报告').kind, 'doc');
+});
+
+test('重排后依来源和动作保留清空、手填和删除，不能串到同一引文的另一项', () => {
+  const { DeskpetApp } = documentRenderer();
+  const app = Object.create(DeskpetApp.prototype);
+  const titles = ['备份目录', '核对目录', '装订目录'];
+  const preview = order => app.projectChecklist({
+    data: { items: order.map(i => ({ text: titles[i], deadline_hint: '2031-04-04T17:00:00+08:00' })) },
+    item_meta: order.map((i, pos) => ({ item_id: 'm1.' + pos, origin: 'model',
+      action_text: titles[i], action_key: i === 2 ? 'b' : 'a' }))
+  });
+  app.draftBase = preview([0, 1, 2]);
+  app.checklist = [{ ...app.draftBase[0], deadline_hint: null }, { ...app.draftBase[2], text: '装订两本' },
+    { item_id: 'manual', text: '自行补充' }];
+  const merged = app.mergeDraft(preview([2, 1, 0]), true);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].text, '装订两本');
+  assert.equal(merged[1].text, titles[0]);
+  assert.equal(merged[1].deadline_hint, null);
+  assert.equal(merged[2].text, '自行补充');
+  assert.equal(app.mergeDraft(preview([2, 1]), true), null);
+  assert.equal(app.mergeDraft([], true), null);
+});
+
+test('协作接龙和真实游戏入口保持分离', () => {
+  const intents = require('../../apps/deskpet/desktop/renderer/intents.js');
+  assert.equal(intents.detectTaskIntent('陪我玩个接龙，你先说一句'), null);
+  assert.equal(intents.detectTaskIntent('陪我玩一局').kind, 'play');
 });

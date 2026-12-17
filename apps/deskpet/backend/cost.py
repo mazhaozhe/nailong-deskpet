@@ -23,11 +23,38 @@ import json
 import tempfile
 import os
 import threading
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional
 
 from apps.deskpet.backend import clock, paths
 
 _lock = threading.Lock()
+_operation = ContextVar("deskpet_usage_operation", default=None)
+
+
+@contextmanager
+def operation(identifier=None):
+    """Group real responses, but never use an operation as their billing identity."""
+    token = _operation.set(hashlib.sha256(str(identifier or uuid.uuid4()).encode()).hexdigest())
+    try:
+        yield
+    finally:
+        _operation.reset(token)
+
+
+def _annotate(entry, usage, phase):
+    if value := _operation.get():
+        entry["operation"] = value
+    if phase:
+        entry["phase"] = phase
+    entry["basis"] = "estimate" if entry["cost_yuan"] is not None else "unknown"
+    if usage:
+        details = usage.get("input_token_details") or {}
+        cached = details.get("cache_read") if isinstance(details, dict) else None
+        if isinstance(cached, int) and 0 <= cached <= entry["input_tokens"]:
+            entry["provider_cache_read"] = cached
 
 
 def _log_path():
@@ -57,7 +84,7 @@ def _save(data: dict) -> None:
 
 
 def record_usage(route: str, model_id: str, usage: Optional[dict],
-                 pricing: Optional[dict], *, event_id: str | None = None) -> tuple[Optional[float], str]:
+                 pricing: Optional[dict], *, event_id: str | None = None, phase: str = "") -> tuple[Optional[float], str]:
     """记一次模型调用的真实用量与折算成本。
 
     参数：
@@ -84,6 +111,7 @@ def record_usage(route: str, model_id: str, usage: Optional[dict],
             }
             if event:
                 entry["event"] = event
+            _annotate(entry, usage, phase)
             data["entries"].append(entry)
             _save(data)
             return None, "用量未知"
@@ -105,6 +133,7 @@ def record_usage(route: str, model_id: str, usage: Optional[dict],
         }
         if event:
             entry["event"] = event
+        _annotate(entry, usage, phase)
         data["entries"].append(entry)
         _save(data)
         return cost, note

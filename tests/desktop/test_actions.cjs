@@ -61,6 +61,17 @@ function setup() {
   return { director, pet, scene, advance, Director };
 }
 
+test('明确的关怀表情不被通用成长片段替换，阅读中不补播', () => {
+  const { director, pet } = setup();
+  pet.clip = id => ({ id, duration: 1234 });
+  director.playFeedback('chat', 90, { expression: 'sit' });
+  assert.equal(pet.calls.at(-1), 'sit');
+  assert.equal(director.active.motion, null);
+  director.playFeedback('scan', 90, { reading: true });
+  assert.equal(director.playFeedback('chat', 90, { expression: 'celebrate' }), false);
+  assert.equal(director.pending, null);
+});
+
 test('动作键表至少 8 态，优先级单调，且全部 anim 都在 manifest 里', (t) => {
   const { director } = setup();
   const table = director.describe();

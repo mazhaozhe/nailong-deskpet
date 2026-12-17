@@ -155,6 +155,10 @@
       let data = {};
       try { data = await response.json(); } catch {}
       if (!response.ok) throw new Error(data.detail || `本地请求失败（${response.status}）`);
+      if (path === '/notice/confirm' && (!Array.isArray(data?.created) ||
+          (data.duplicates !== undefined && !Array.isArray(data.duplicates)))) {
+        throw Error('确认回执未收全，请沿用原编号重试。');
+      }
       return data;
     }
 
@@ -165,7 +169,8 @@
 
     async parseNoticeDocument(file, mode, onProgress) {
       const query = new URLSearchParams({ filename: file.name, mode });
-      const response = await fetch(`/api/notice/document?${query}`, {
+      const route = file.bundle ? `bundle?mode=${mode}` : `document?${query}`;
+      const response = await fetch(`/api/notice/${route}`, {
         method: 'POST',
         headers: { 'X-User-Id': this.uid, 'Content-Type': 'application/octet-stream' },
         body: file
@@ -273,8 +278,21 @@
         this.shell.getSettings().then((settings) => this.applyDesktopSettings(settings)).catch(() => {});
       }
       // 动作 ttl 的到期判定挂在渲染循环上（不另起定时器，也不跟 pet.js 的 rAF 打架）
-      const pump = (now) => { this.director.tick(now); requestAnimationFrame(pump); };
-      requestAnimationFrame(pump);
+      let frame = null;
+      const pump = (now) => {
+        frame = null;
+        if (document.hidden) return;
+        this.director.tick(now);
+        frame = requestAnimationFrame(pump);
+      };
+      const syncFrame = () => {
+        if (document.hidden) {
+          if (frame !== null) cancelAnimationFrame(frame);
+          frame = null;
+        } else if (frame === null) frame = requestAnimationFrame(pump);
+      };
+      document.addEventListener('visibilitychange', syncFrame);
+      syncFrame();
       const jobs = [
         this.pet.load().then(() => this.playPendingGrowthAction()).catch((error) => this.setBubble(error.message)),
         this.syncGrowth().catch(() => this.setBubble('本地成长数据暂时读不到，点我仍可打开清单。')),
@@ -349,6 +367,7 @@
 
 
       $('#parseNotice').addEventListener('click', () => this.parseNotice());
+      $('#noticeText').addEventListener('input', () => this.updateChecklistControls());
       $('#clearNotice').addEventListener('click', () => this.clearNotice());
       this.bindNoticeFiles();
       $('#confirmChecklist').addEventListener('click', () => this.confirmChecklist());
@@ -613,7 +632,10 @@
       const input = $('#chatInput');
       const send = $('#chatSend');
       if (!input || !send) return;
-      input.addEventListener('input', () => this.updateChatSend());
+      input.addEventListener('input', () => {
+        if (this.chatRetry && input.value.trim() !== this.chatRetry.text) this.chatRetry = null;
+        this.updateChatSend();
+      });
       input.addEventListener('focus', () => this.setChatPinned(true));
       input.addEventListener('blur', () => {
         // 正在等回复、或者框里还有字，都不许自动收起（打到一半框没了最烦）
@@ -685,7 +707,7 @@
     }
 
     feedback(id, options) {
-      this.director?.playFeedback(id, this.growth?.intimacy ?? 0, options);
+      this.director?.playFeedback?.(id, this.growth?.intimacy ?? 0, options);
     }
 
     chatMoodAnimation(mood) {
@@ -699,11 +721,13 @@
         concerned: 'sit',
         calm: 'idle'
       };
-      return table[mood] || 'idle';
+      return Object.hasOwn(table, mood) ? table[mood] : 'idle';
     }
 
     // ---- 会话 5：思考态 + 本地意图（都不烧模型） ----
     beginThinking(source) {
+      // 勿让思考态先打断原动作，再误以为可以展示答复表情。
+      if ((source === 'chat' || source === 'agent') && !this.director.canShowChat(source)) return;
       // ttl 是兜底：请求挂死也必须能自己回落，不许永远卡在思考态
       this.director.play('thinking', { ttl: 15000, source, motion: 'listen' });
     }
@@ -761,7 +785,7 @@
       if (!text || this.chatBusy) return;
       input.value = '';
       // 本地意图在两种聊天模式共用，先处理再选择后端路由。
-      if (this.handleLocalIntent(text)) { this.updateChatSend(); return; }
+      if (!this.storyActive && this.handleLocalIntent(text)) { this.updateChatSend(); return; }
       // 会话 4：Agent 模式打开 → 走完整 Agent（全工具、需审批、可联网）
       if (this.agentMode) {
         await this.sendAgentChat(text);
@@ -771,6 +795,7 @@
       this.setChatPinned(true);
       this.updateChatSend();
       const turn = this.beginChatTurn(text, 'chat');
+      const timing = this.lastOrdinaryChatTiming = { start: globalThis.performance?.now?.() };
       const typing = this.showChatTyping();
       // 请求一发出立刻进思考态：不等后端（关态走规则回复同样有思考态）
       this.beginThinking('chat');
@@ -779,14 +804,18 @@
           message: text,
           session_id: this.chatSession,
           request_id: turn.id,
-          history: this.chatTurns.slice()
+          history: this.chatTurns.filter(row => row.mode !== 'agent')
+            .map(({ role, content }) => ({ role, content }))
         });
         this.clearChatTyping(typing);
-        const reply = (result.data && result.data.reply) || '……';
-        this.finishChatTurn(turn, reply, result.degraded ? result.degrade_reason : '');
+        const reply = result?.data?.reply;
+        if (typeof reply !== 'string' || !reply.trim()) throw Error('回复未收全，可重试原消息。');
+        this.storyActive = Boolean(result.story_active);
+        this.finishChatTurn(turn, reply, result.degraded ? result.degrade_reason : '', result.local_only, result.history_safe);
+        timing.replyRendered = globalThis.performance?.now?.();
         this.endThinking('chat');
         this.renderGrowth(result.growth);
-        if (result.data?.reply) this.feedback('chat', { fallback: this.chatMoodAnimation(result.data.mood) });
+        if (result.data?.reply) this.feedback('chat', { expression: this.chatMoodAnimation(result.data.mood) });
       } catch (error) {
         this.clearChatTyping(typing);
         this.endThinking('chat');
@@ -810,16 +839,21 @@
       return { id: crypto.randomUUID(), text, mode };
     }
 
-    finishChatTurn(turn, reply, reason = '') {
+    finishChatTurn(turn, reply, reason = '', localOnly = false, historySafe = true) {
       this.appendChat('pet', reply, reason);
-      // ChatTurn 限 400 个 Unicode 字符，只裁剪回传历史，界面和本轮输入保留全文。
-      const historyText = (text) => Array.from(text).slice(0, 400).join('');
-      this.chatTurns.push({ role: 'user', content: historyText(turn.text) },
-        { role: 'assistant', content: historyText(reply) });
+      turn.delivered = true;
+      if (!historySafe && !localOnly) return;
+      if (localOnly || Array.from(turn.text).length > 400 || Array.from(reply).length > 400) {
+        this.chatTurns = [];
+        return;
+      }
+      this.chatTurns.push({ role: 'user', content: turn.text, mode: turn.mode },
+        { role: 'assistant', content: reply, mode: turn.mode });
       this.chatTurns = this.chatTurns.slice(-12);
     }
 
     retryChatTurn(input, turn, error) {
+      if (turn.delivered) return;
       this.chatRetry = turn;
       if (!input.value) input.value = turn.text;
       this.appendChat('pet', `本地服务暂时没回应：${error.message}`);
@@ -835,6 +869,7 @@
           try {
             await this.api.post('/agent/mode', { enabled: next });
             this.agentMode = next;
+            this.storyActive = false;
             this.toast(next ? 'Agent 模式已打开' : 'Agent 模式已关闭');
           } catch (error) {
             this.toast(`切换失败：${error.message}`);
@@ -918,15 +953,17 @@
         // 审批循环期间继续显示思考态（模型在等你的决定，不是在发呆）
         this.beginThinking('agent');
         result = await this.resolveApprovals(result);
+        if (!result?.status || (result.status === 'ok' &&
+            (typeof result.reply !== 'string' || !result.reply.trim()))) {
+          throw Error('回复未收全，可重试原消息。');
+        }
         const reply = result.status === 'ok'
           ? (result.reply || '……')
           : (result.reply || result.degrade_reason || '这次没做成，等下再试。');
-        this.finishChatTurn(turn, reply, result.mood && result.status === 'degraded' ? result.degrade_reason : '');
+        this.finishChatTurn(turn, reply, result.mood && result.status === 'degraded' ? result.degrade_reason : '', result.local_only);
         this.endThinking('agent');
         this.renderGrowth(result.growth);
-        if (result.status === 'ok') this.feedback('chat', { fallback: 'celebrate' });
-        else if (result.mood) this.director.play(this.chatMoodAnimation(result.mood), { ttl: 2000, source: 'agent-mood' });
-        else this.director.play('shy', { ttl: 2000, source: 'agent-mood' });
+        this.feedback('chat', { expression: this.chatMoodAnimation(result.mood) });
       } catch (error) {
         this.clearChatTyping(typing);
         this.retryChatTurn(input, turn, error);
@@ -1314,16 +1351,16 @@
       const supported = input.accept.split(',');
       const select = (files) => {
         if (this.noticeBusy || !files?.length) return;
-        if (files.length > 1) {
-          $('#parseStatus').textContent = '一次可拆解一个文件，请单独选择或拖入。';
+        if (this.checklistConfirmation) return;
+        if (files.length > 32 || (files.length > 1 && !input.multiple)) {
+          $('#parseStatus').textContent = input.multiple ? '一次最多 32 个文件。' : '当前选择器只支持一个文件。';
           return;
         }
-        const [file] = files;
-        if (!supported.some((extension) => file.name.toLowerCase().endsWith(extension))) {
+        if (!Array.from(files).every(file => supported.some(extension => file.name.toLowerCase().endsWith(extension)))) {
           $('#parseStatus').textContent = '请选择 PDF、Word（.docx）、TXT 或 PNG、JPG、JPEG 图片。';
           return;
         }
-        this.setNoticeFile(file);
+        this.setNoticeFile(files[0], Array.from(files));
       };
 
       $('#chooseNoticeFile').addEventListener('click', () => input.click());
@@ -1359,19 +1396,27 @@
       });
     }
 
-    setNoticeFile(file) {
+    setNoticeFile(file, selection = file ? [file] : []) {
+      if (this.checklistConfirmation) return;
+      if (this.draftBase && !this.mergeDraft([], false)) {
+        $('#parseStatus').textContent = '已保留编辑中的清单，确认或清空后再换材料。';
+        return;
+      }
+      this.noticeFiles = selection;
       this.noticeFile = file;
       if (!file) $('#noticeFile').value = '';
       const name = $('#noticeFileName');
-      name.textContent = file?.name || '';
-      name.title = file?.name || '';
+      name.textContent = selection.length > 1 ? selection.map((f,i) => `${i+1}. ${f.name}`).join('、') : file?.name || '';
+      name.title = name.textContent;
       $('#removeNoticeFile').hidden = !file;
-      $('#noticeText').disabled = this.noticeBusy || Boolean(file);
+      $('#noticeText').disabled = Boolean(this.noticeBusy);
       $('#parseStatus').textContent = '';
       this.resetChecklist();
     }
 
     clearNotice() {
+      if (this.checklistConfirmation) return;
+      this.draftBase = null;
       $('#noticeText').value = '';
       this.setNoticeFile(null);
       this.updateBubbleSummary();
@@ -1379,48 +1424,98 @@
 
     setNoticeBusy(busy) {
       this.noticeBusy = busy;
-      $('#parseNotice').disabled = busy || this.agentModeUpdating;
+      const locked = busy || Boolean(this.checklistConfirmation);
+      $('#parseNotice').disabled = locked || this.agentModeUpdating;
       $$('#clearNotice, #chooseNoticeFile, #noticeFile, #removeNoticeFile')
-        .forEach((control) => { control.disabled = busy; });
-      $('#noticeText').disabled = busy || Boolean(this.noticeFile);
+        .forEach((control) => { control.disabled = locked; });
+      $('#noticeText').disabled = locked;
       if (busy) $('#noticeDropZone').classList.remove('drag-over');
       this.updateChecklistControls({ syncRows: true });
     }
 
     async parseNotice() {
-      if (this.noticeBusy || this.agentModeUpdating) return;
+      if (this.noticeBusy || this.agentModeUpdating || this.checklistConfirmation) return;
       const file = this.noticeFile;
       const text = $('#noticeText').value.trim();
       if (!file && !text) { this.toast('先粘贴通知、拖入文件或选择文件'); return; }
+      const files = this.noticeFiles ?? (file ? [file] : []);
+      let upload = file;
+      if (file && (text || files.length > 1)) {
+        const meta = { version: 1, text, files: files.map(({name, size}) => ({name, size})) };
+        upload = new Blob([JSON.stringify(meta) + '\n', ...files]);
+        upload.bundle = true;
+      }
 
       this.showView('notice');
       this.setNoticeBusy(true);
       this.feedback('scan', { reading: true });
-      this.resetChecklist();
+      const ticket = this.noticeTicket = Symbol();
+      const timing = this.lastNoticeTiming = { start: globalThis.performance?.now?.() };
+      this.checklist ??= [];
       const mode = this.agentMode ? 'agent' : 'standard';
       const label = this.agentMode ? 'Agent 文档模式' : '普通模式';
       const status = $('#parseStatus');
       status.textContent = `${label} · ${file ? '正在读取文件' : '正在拆解通知'}…`;
       this.setBubble(status.textContent);
       try {
-        const result = file
-          ? await this.api.parseNoticeDocument(file, mode, ({ stage, processed, total, location }) => {
+        const pending = this.pendingPreview;
+        this.pendingPreview = null;
+        const reusable = pending && pending.file === file && pending.text === text &&
+          pending.mode === mode && pending.day === new Date().toDateString();
+        const result = reusable ? pending.result : file
+          ? await this.api.parseNoticeDocument(upload, mode, ({ stage, processed, total, location }) => {
+            if (ticket !== this.noticeTicket) return;
+            timing.firstProgress ??= globalThis.performance?.now?.();
             const phase = stage === 'review' ? '正在复核清单' : '正在提取文字与图片';
             const count = total > 0 ? ` ${processed}/${total}` : '';
             status.textContent = `${label} · ${phase}${count}${location ? ` · ${location}` : ''}`;
           })
           : await this.api.post('/notice/parse', { notice_text: text, mode, use_v4_pro: false });
-        const bytes = file ? await file.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
+        timing.resultReceived = globalThis.performance?.now?.();
+        if (ticket !== this.noticeTicket || file !== this.noticeFile || text !== $('#noticeText').value.trim()) return;
+        const material = upload?.bundle ? new Blob([result.material_context || 'v3', '\n', upload]) : upload;
+        const bytes = file ? await material.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
         const hash = await crypto.subtle.digest('SHA-256', bytes);
+        if (ticket !== this.noticeTicket || file !== this.noticeFile || text !== $('#noticeText').value.trim()) return;
+        if (!Array.isArray(result?.data?.items) || result.data.items.some(x => !x || typeof x.text !== 'string' || !x.text.trim()))
+          throw Error('清单格式不完整');
+        const draft = this.projectChecklist(result);
+        const same = this.draftCurrent();
+        if (this.checklistReady && (result.warnings?.length || (result.degraded && result.mode !== 'rules'))) {
+          status.textContent = '结果不完整，已保留上次清单。' + (result.degrade_reason || result.warnings?.[0] || '');
+          return;
+        }
+        let merged = this.mergeDraft(draft, same);
+        if (!merged) {
+          this.draftBlocked = true;
+          this.pendingPreview = { file, text, mode, result, day: new Date().toDateString() };
+          const conflicts = [];
+          const reconciled = this.mergeDraft(draft, same, conflicts);
+          const field = conflicts[0];
+          const detail = reconciled && field
+            ? `${field.label}有 ${conflicts.length} 处冲突。\n手改：${field.old}\n新版：${field.next}\n采用新版冲突值，保留其余编辑？`
+            : `原稿与新版无法逐项对应。\n用新版 ${draft.length} 项替换原稿及手动改动？`;
+          if (!window.confirm?.(detail + '\n取消会保留原稿。')) {
+            status.textContent = '已保留原稿。再次拆解可核对这份结果。';
+            return;
+          }
+          merged = reconciled || draft.map(row => ({ ...row }));
+          this.pendingPreview = null;
+        }
         this.noticeDigest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
-        this.loadChecklist(result);
+        this.draftInput = { file, text };
+        this.draftBlocked = false;
+        this.draftBase = draft;
+        this.checklist = merged;
         this.checklistReady = true;
         this.renderChecklist();
+        timing.rendered = true;
         this.renderTodoStrip(this.checklist.map((item) => item.text));
         if (this.machine.state === 'notice') this.machine.transition('checklist');
         const degraded = Boolean(result.degraded);
         const stats = result.extraction_stats;
-        const outcome = stats?.model_retained === 0 && result.mode !== 'rules' ? '模型未保留事项' : { model: '模型抽取完成', rules: '本地规则完成', agent: 'Agent 复核完成' }[result.mode];
+        const outcome = result.mode === 'agent' && !stats?.review_complete ? '复核未完成'
+          : stats?.model_retained === 0 && result.mode !== 'rules' ? '模型未保留事项' : { model: '模型抽取完成', rules: '本地规则完成', agent: 'Agent 复核完成' }[result.mode];
         const message = this.checklist.length ? `提取到 ${this.checklist.length} 项，请核对拆解结果` : '未提取到待办';
         status.textContent = [
           `${label} · ${outcome} · ${message}`,
@@ -1431,15 +1526,22 @@
           result.mode === 'rules' ? '（规则版）' : '', degraded);
         if (degraded && !this.keyConfigured && !this.keyPromptDismissed) $('#keyPrompt').hidden = false;
       } catch (error) {
+        if (ticket !== this.noticeTicket) return;
         status.textContent = `${label} · 拆解失败，${file ? '已保留所选文件' : '已保留原文'}，可重试。\n${error.message}`;
         this.setBubble('这次拆解没完成，请查看通知页。', '', true);
       } finally {
-        this.director?.finishReading(this.checklistReady);
-        this.setNoticeBusy(false);
+        if (!this.noticeTicket || ticket === this.noticeTicket) {
+          this.director?.finishReading(this.checklistReady);
+          this.setNoticeBusy(false);
+          if (timing.rendered) timing.editable = globalThis.performance?.now?.();
+        }
       }
     }
 
     resetChecklist() {
+      this.pendingPreview = null;
+      this.noticeTicket = this.draftInput = this.draftBase = null;
+      this.draftBlocked = false;
       this.noticeDigest = null;
       this.checklist = [];
       this.checklistConfirmation = null;
@@ -1448,14 +1550,76 @@
     }
 
     loadChecklist(result) {
+      this.checklist = this.projectChecklist(result);
+    }
+
+    draftCurrent() {
+      return !this.draftInput || (this.noticeFile === this.draftInput.file &&
+        $('#noticeText').value.trim() === this.draftInput.text);
+    }
+
+    mergeDraft(next, same, conflicts = null) {
+      const rows = next.map(row => ({ ...row }));
+      if (!this.draftBase) return rows;
+      const current = new Map(this.checklist.map(row => [row.item_id, row]));
+      const identity = row => row.actionKey || JSON.stringify([row.sources, row.source, row.action_evidence || row.text]);
+      // Reordering must not move edits. If a citation supports several actions,
+      // use the original title only to disambiguate, never the edited text.
+      const group = items => {
+        const byKey = new Map();
+        for (const row of items) {
+          const key = identity(row);
+          if (!byKey.has(key)) byKey.set(key, []);
+          byKey.get(key).push(row);
+        }
+        return byKey;
+      };
+      const originals = group(this.draftBase);
+      const replacements = group(rows);
+      const before = new Set(this.draftBase.map(row => row.item_id));
+      const manual = this.checklist.filter(row => !before.has(row.item_id));
+      const dropped = new Set();
+      if (manual.length && !same) return null;
+      for (const old of this.draftBase) {
+        const edited = current.get(old.item_id);
+        const fields = ['text', 'time_hint', 'deadline_hint'].filter(k => (edited?.[k] ?? null) !== (old[k] ?? null));
+        if (edited && !fields.length) continue;
+        if (!same) return null;
+        let matches = replacements.get(identity(old)) || [];
+        const former = originals.get(identity(old));
+        if (!edited && !matches.length && !rows.length) continue;
+        if (old.actionKey && former.length === matches.length && former.length > 1) {
+          if (former.filter(row => row.text === old.text).length !== 1) return null;
+          matches = matches.filter(row => row.text === old.text);
+        } else if (former.length !== 1) return null;
+        if (matches.length !== 1) return null;
+        const [row] = matches;
+        if (!edited) { dropped.add(row); continue; }
+        for (const field of fields) {
+          if ((row[field] ?? null) !== (old[field] ?? null) && row[field] !== edited[field]) {
+            if (!conflicts) return null;
+            const value = v => String(v || '已清空').slice(0, 48);
+            conflicts.push({ label: value(old.text), old: value(edited[field]), next: value(row[field]) });
+            continue;
+          }
+          row[field] = edited[field];
+        }
+        if (fields.includes('time_hint') && row.time_hint === edited.time_hint)
+          Object.assign(row, { timeLabel: '安排', timeParts: null, anchor: '', unresolved: false });
+      }
+      return rows.filter(row => !dropped.has(row)).concat(manual);
+    }
+
+    projectChecklist(result) {
       const retained = result.extraction_stats?.model_retained;
-      this.checklist = (result.data.items || []).map((item, i) => {
+      return (result.data.items || []).map((item, i) => {
         const meta = result.item_meta?.[i];
         const model = meta ? meta.origin === 'model' : i < retained;
         const timing = meta?.time_facts?.find(fact => fact.value === item.time_hint)
           || meta?.time_facts?.find(fact => fact.role !== 'deadline' || !item.deadline_hint);
         return {
           ...item, item_id: meta?.item_id || crypto.randomUUID(),
+          actionKey: meta?.action_key,
           text: meta?.action_text || item.text,
           origin: model ? '模型提取' : result.mode === 'rules' ? '本地规则'
             : meta || retained != null ? '规则补充' : '',
@@ -1561,13 +1725,14 @@
       const button = $('#confirmChecklist');
       const count = this.checklist.length;
       const ready = count > 0 && this.checklist.every((item) => item.text.trim());
-      button.disabled = this.noticeBusy || (!this.checklistConfirmation && !ready);
+      button.disabled = this.noticeBusy || (!this.checklistConfirmation && (!ready || !this.draftCurrent() || this.draftBlocked));
       button.textContent = this.checklistConfirmation ? (this.noticeBusy ? '正在提交…' : '重试确认')
         : `加入待办${count ? `（${count}）` : ''}`;
     }
 
     async confirmChecklist() {
       const button = $('#confirmChecklist');
+      if (!this.checklistConfirmation && (!this.draftCurrent() || this.draftBlocked)) return;
       if (this.noticeBusy || button.disabled || !this.checklist.length) return;
       if (!this.checklistConfirmation) {
         const items = this.checklist.map((item) => ({
@@ -1579,6 +1744,7 @@
       }
       this.setNoticeBusy(true);
       let count = this.checklistConfirmation.items.length;
+      const timing = this.lastConfirmationTiming = { start: globalThis.performance?.now?.() };
       let saved = false;
       try {
         let result = await this.api.post('/notice/confirm', this.checklistConfirmation);
@@ -1594,6 +1760,8 @@
         }
         count = result?.created?.length ?? count;
         saved = true;
+        timing.accepted = globalThis.performance?.now?.();
+        this.checklistConfirmation = null;
         this.clearNotice();
         await Promise.all([this.loadTodos(), this.loadGrowth()]);
         this.feedback('file');

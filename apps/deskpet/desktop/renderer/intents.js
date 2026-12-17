@@ -25,6 +25,7 @@ const OPEN_ALLOWED_HOSTS = Object.freeze([
 ]);
 
 const OPEN_VERB = /打开|访问|帮我开|给我开|去看看|看看|\bopen\b/i;
+const FICTION = /轮流(?:编|讲|接)|(?:编|讲|说)(?:个|一个)?小?故事|故事接龙|(?:玩|来|一起)(?:个|一个)?接龙|故事里|戏里|台词|扮演|角色说/;
 const NO_LOCAL_ACTION = /不(?:要|用|必|需要|许|准|想|能|再|可|打开|访问)|别(?:再|帮我|给我|直接|自动)?(?:开|打开|访问|导出|写|玩)|勿|禁止|没说|算了|取消|示例|样例|举例|审批|批准|引文|引用|不要照做|\b(?:not|never|don['’]t)\b/i;
 const URL_RE = /https?:\/\/[^\s"'<>()（）【】，。；、]+/i;
 
@@ -75,7 +76,7 @@ function detectOpenIntent(text, { fromModel = false } = {}) {
   const url = extractUrl(body);
   if (!url) return null;
   const request = body.replace(URL_RE, ' ');
-  if (URL_RE.test(request) || NO_LOCAL_ACTION.test(request) || !OPEN_VERB.test(request)) return null;
+  if (URL_RE.test(request) || FICTION.test(request) || NO_LOCAL_ACTION.test(request) || !OPEN_VERB.test(request)) return null;
   return { url, allowed: isAllowedExternalUrl(url) };
 }
 
@@ -90,7 +91,8 @@ const TASK_RULES = [
  */
 function detectTaskIntent(text) {
   const body = String(text || '');
-  if (NO_LOCAL_ACTION.test(body)) return null;
+  if (FICTION.test(body)) return null;
+  if (NO_LOCAL_ACTION.test(body) || /(?:他说|她说|别人|不是我|只是|吐槽|反话|不爱|不喜欢|不打算|没想|记住|叫我|忘掉|[“”「」"])/.test(body)) return null;
   for (const rule of TASK_RULES) {
     if (rule.re.test(body)) return { kind: rule.kind, label: rule.label };
   }

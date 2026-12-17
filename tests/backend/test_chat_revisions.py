@@ -116,6 +116,32 @@ def test_reordering_requires_explicit_correction_and_does_not_swap_other_facts()
     assert "书店" not in ask(start, "我把顺序说反了。", "第二个待办是哪个？")
 
 
+@pytest.mark.parametrize("prefix", ["我刚才说错了，", "纠正一下：", "修正一下。", "我改一下\n"])
+def test_order_edits_apply_to_clauses_and_survive_followup(prefix):
+    initial = "第一条是沿湖线，第二条是登山线，第三条是穿城线。第一条是什么？"
+    edit = prefix + "第三条换成环城线。"
+    reply = ask(initial, edit)
+    assert "环城线" in reply and "穿城线" not in reply
+    assert "环城线" in ask(initial, edit, "那第三条呢？")
+    assert "登山线" in ask(initial, edit, "第二条呢？")
+
+
+def test_several_order_edits_are_one_change():
+    start = "第一组是风铃，第二组是树叶，第三组是水滴。"
+    edit = "修正一下，第一组改为琴声；第三组换成潮水。"
+    assert "琴声" in ask(start, edit, "第一项呢？")
+    assert "潮水" in ask(start, edit, "第三组呢？")
+    assert "树叶" in ask(start, edit, "第二组呢？")
+
+
+@pytest.mark.parametrize("edit", [
+    "我说不改，第一组改为琴声。", "同事说，第一组改为琴声。", "举例，第一组改为琴声。",
+    "第一组改为琴声吗？", "第一组改为琴声，第一组改为水声。", "第一组改为琴声；第二台改为水声。",
+])
+def test_non_edits_do_not_become_ordered_facts(edit):
+    assert "琴声" not in ask("第一组是风铃，第二组是树叶。", edit, "第一项呢？")
+
+
 def test_names_do_not_survive_withdrawal_or_become_user_identity():
     assert "猫叫" not in ask("如果我的猫就叫月亮。")
     assert "猫" not in ask("我的猫就叫小青。", "刚才那只是举例，别当真。", "谁是小青？")

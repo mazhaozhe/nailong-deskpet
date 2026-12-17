@@ -163,10 +163,28 @@ class ActionDirector {
     return true;
   }
 
-  playFeedback(id, score, { reading = false, fallback = FEEDBACK[id] } = {}) {
+  canShowChat(source) {
+    const active = this.active;
+    if (!active) return true;
+    if (active.key === 'sleep' || active.interaction) return false;
+    // Thinking may renew its own lease or replace a previous reply. It must not
+    // preempt feedback that would have blocked the reply itself.
+    if (source && (active.source === source || active.source === 'feedback-chat')) return true;
+    return active.priority <= PRIORITY.MOOD;
+  }
+
+  playFeedback(id, score, { reading = false, fallback = FEEDBACK[id], expression } = {}) {
     if (!Object.hasOwn(FEEDBACK, id)) return false;
     // 睡眠没有超时，短提示不能等到用户次日唤醒才播放。
     if (this.active?.interaction?.kind === 'bedtime' && !reading) return false;
+    if (id === 'chat' && expression) {
+      // 情绪只属于这轮回答。拖动、睡眠或工作结束后不再补播。
+      if (!this.canShowChat()) return false;
+      if (expression !== 'wave') {
+        return this.play(expression, { source: 'feedback-chat', priority: PRIORITY.MOOD, ttl: 2000 });
+      }
+      fallback = expression;
+    }
     const clip = this.pet?.clip?.(id, score);
     const motion = clip || (reading ? 'read' : null);
     const key = clip ? FEEDBACK[id] : fallback;

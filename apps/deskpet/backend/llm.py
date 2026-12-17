@@ -332,6 +332,7 @@ class LlmGateway:
                            f"每日上限 {daily} 元，自动降级规则版")
 
         want = MANUAL_ID if prefer_manual else PRIMARY_ID
+        private_request = capability == "free_chat" or getattr(schema, "private_request", False)
         last_reason = ""
         bypass_cache = False
         length_failure = False
@@ -349,12 +350,15 @@ class LlmGateway:
                 self._session_calls[session_id] = \
                     self._session_calls.get(session_id, 0) + 1
             try:
-                if disable_thinking:
+                if private_request and hasattr(model, "model_copy"):
+                    # User text and revisions are never stored in the shared prompt cache.
+                    model = model.model_copy(update={"cache": False, "max_retries": 0})
+                if disable_thinking and hasattr(model, "model_copy"):
                     overrides: dict[str, Any] = {
-                        "extra_body": {**(model.extra_body or {}), "thinking": {"type": "disabled"}},
+                        "extra_body": {**(getattr(model, "extra_body", None) or {}), "thinking": {"type": "disabled"}},
                     }
                     model = model.model_copy(update=overrides)
-                if bypass_cache and hasattr(model, "model_copy"):
+                if bypass_cache and not private_request and hasattr(model, "model_copy"):
                     model = model.model_copy(update={"cache": _refresh_cache(model)})
                 request = _structured_call(model, schema, messages)
                 raw = await request.ainvoke(messages)
@@ -369,7 +373,11 @@ class LlmGateway:
             metadata = getattr(message, "response_metadata", None) or {}
             call_cost = None
             if not metadata.get("deskpet_cache_hit"):
-                call_cost, _note = cost.record_usage(route, want, usage, self._pricing.get(want))
+                response_id = metadata.get("response_id") or metadata.get("id") or getattr(message, "id", None)
+                call_cost, _note = cost.record_usage(
+                    route, want, usage, self._pricing.get(want),
+                    event_id=str(response_id) if response_id else None,
+                    phase=f"{schema.__name__}/{_attempt + 1}")
             if (call_cost is not None and per_call is not None
                     and call_cost > per_call):
                 return Outcome(None, True,
@@ -431,6 +439,8 @@ class LlmGateway:
             self._session_calls[session_id] = \
                 self._session_calls.get(session_id, 0) + 1
         try:
+            if capability in {"parse_notice", "free_chat"} and hasattr(model, "model_copy"):
+                model = model.model_copy(update={"cache": False})
             raw = await _structured_call(model, schema, messages).ainvoke(messages)
             usage = getattr(raw.get("raw"), "usage_metadata", None) \
                 if isinstance(raw, dict) else None

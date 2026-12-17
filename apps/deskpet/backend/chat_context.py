@@ -5,6 +5,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+
+QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
+_SPEAKER = re.compile(
+    r"^(?:台词|角色|戏里|故事里|(?:他|她|它)(?:说|问)(?:道|我)|"
+    r"(?!我(?:想|要|来)?问)[\w·]{1,16}(?:说|问|喊)(?:道|我)?\s*[：:「『“\"])")
+
+
+def reported_speech(text: str) -> bool:
+    """An attributed line alone does not authorize access to the user's data."""
+    return bool(_SPEAKER.match(text.strip()) or QUOTED.fullmatch(text.strip()))
+
+
 _HYPOTHETICAL = re.compile(r"假如|假设|假装|举(?:个|一个)?例|比如说|如果我叫|设想|练(?:习)?台词|扮演")
 _DISCLAIM = re.compile(r"(?:刚才|刚刚|上句|前面).{0,18}(?:演示|示范)(?:语气|用法|说法)|别把(?:那句|上句|刚才的话)当成我的(?:情况|喜好)|(?:刚才|刚刚|这|那).{0,8}(?:只是|是个?|当作).{0,4}(?:例子|假设|台词|虚构|演练)|别当(?:真|我的资料)")
 _NEGATIVE_REMINDER = re.compile(r"我不是说过不喜欢([^，,。？?]{1,20}?)了?吗[？?]?$")
@@ -32,6 +44,18 @@ _WITHDRAW_OWNER = re.compile(rf"^(?:我说的?|关于)?(?:我(?:的)?)?({RELATIO
 _FIRST_STEP = re.compile(rf"^我(?!(?:的)?(?:{RELATION}|们|不))([\w·]{{2,12}}?)(?:就喜欢|习惯|总是)先([\w·]{{2,16}})$")
 _SPEED = re.compile(r"^(?:听|看)[\w·]{1,10}我(?:就|最)?(?:爱|喜欢|选)(原速|[一二两三\d.]+倍速)$")
 _SELECT = re.compile(r"^我(?:也|还是|也还是|仍然)?(?:选|喜欢)(原速|[一二两三\d.]+倍速)$")
+
+
+def duty_clauses(text: str) -> dict[str, str]:
+    """Only standalone assignments name an owner whose previous duty can be retired."""
+    if (_QUESTION.search(text) or _HYPOTHETICAL.search(text) or _DISCLAIM.search(text)
+            or re.search(r'[“”「」"]', text)):
+        return {}
+    result = {}
+    for part in _END.split(text):
+        if (match := _DUTY.fullmatch(part.strip())) and re.search("负责|担任|管", part):
+            result[match["who"]] = part.strip()
+    return result
 
 
 def _preference_parts(turn: str) -> list[str]:
@@ -115,10 +139,84 @@ def _names(turn: str) -> dict[str, str]:
     return result
 
 
-_ORDERED_PAIR = re.compile(
-    r"第一个[\w·]{0,8}?是([\w·]{1,16})[，,]第二个(?:是|为)([\w·]{1,16})[。！!]*$")
+_ORDINAL = r"第([一二三四五六七八九十]|[1-9]\d?)([\u4e00-\u9fff])"
+_ORDER_ENTRY = re.compile(_ORDINAL + r"([\w·]{0,8}?)(?:是|为|[:：])\s*([\w·-]{1,24})$")
+_ORDER_LIST = re.compile(r"(?:我(?:的)?|按)?(?:顺序|次序)(?:是|为|[:：])\s*"
+                         r"([\w·-]{1,24}(?:\s*、\s*[\w·-]{1,24}){1,9})")
+_ORDER_EDIT = re.compile(r"(?:只|仅)?(?:把|将)?" + _ORDINAL +
+                         r"(?:从([\w·-]{1,24}?))?(?:改为|改成|换成|换为|改作)([\w·-]{1,24})[。！!]*$")
+_EDIT_LEAD = re.compile(r"(?:我)?(?:刚才|刚刚)?(?:(?:更正|修正|纠正|修改|改)(?:一下)?|(?:说|写|记)错了)")
+_ORDER_FOLLOW = re.compile(r"(?:那|还有|再说说)?" + _ORDINAL + r"(?:呢|是什么|是啥)[？?。]*$")
+_ORDER_QUERY = re.compile(_ORDINAL + r"(?:是|[\w·]{1,6}的是)(?:什么|哪|啥)")
+_COMPARISON = re.compile(r"哪[\u4e00-\u9fff][^，,。！？?]{0,12}(?:更|最|比较)")
 _SWAP_PAIR = re.compile(r"(?:顺序|先后|次序)(?:说|记|弄|写)?反了|(?:前后|顺序)颠倒了")
 _SPOKEN = re.compile(r"我(?:把[\w·]{1,10}|[\w·]{0,10}的时候(?:居然|不小心)?)说成了[「“]?([\w·]{1,16})[”」]?[。！!]*$")
+
+
+def _position(label: str) -> int:
+    return int(label) if label.isdecimal() else "一二三四五六七八九十".index(label) + 1
+
+
+def _before_order_query(text: str) -> str:
+    """A trailing lookup does not make the preceding statement hypothetical."""
+    parts = [p.strip() for p in _END.split(text) if p.strip()]
+    if len(parts) > 1 and _ORDER_FOLLOW.fullmatch(parts[-1]):
+        return "，".join(parts[:-1])
+    return text
+
+
+def _revised_order(text: str, unit: str, items: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Only apply an unambiguous set of edits to the current list, all or none."""
+    text = _before_order_query(text)
+    if "第" not in text or _QUESTION.search(text):
+        return None
+    clauses = [p.strip() for p in _END.split(text.replace("：", "，").replace(":", ",")) if p.strip()]
+    if clauses and _EDIT_LEAD.fullmatch(clauses[0]):
+        clauses = clauses[1:]
+    edits = {}
+    for clause in clauses:
+        match = _ORDER_EDIT.fullmatch(clause)
+        if not match or match[2] not in (unit, "项", "个"):
+            return None
+        index = _position(match[1]) - 1
+        if index >= len(items) or index in edits:
+            return None
+        if match[3] and match[3] != items[index]:
+            return None
+        edits[index] = match[4]
+    if edits:
+        return tuple(edits.get(i, value) for i, value in enumerate(items))
+    return None
+
+
+def _enumeration(text: str) -> tuple[str, tuple[str, ...]] | None:
+    """Only a contiguous sequence of explicit statements establishes an order."""
+    if _HYPOTHETICAL.search(text) or _DISCLAIM.search(text) or reported_speech(text):
+        return None
+    if "、" in text and (listing := _ORDER_LIST.fullmatch(_before_order_query(text).rstrip("。！!"))):
+        return "项", tuple(value.strip() for value in listing[1].split("、"))
+    if "第" not in text:
+        return None
+    entries = []
+    for part in _END.split(_before_order_query(text)):
+        if not part.strip():
+            continue
+        match = _ORDER_ENTRY.search(part.strip())
+        if not match:
+            if entries:
+                if _QUESTION.search(part) and (_ORDER_QUERY.search(part) or _COMPARISON.search(part)):
+                    break
+                return None
+            continue
+        if (_position(match[1]) != len(entries) + 1 or _QUESTION.search(part)
+                or re.search("不|未|没|并非", match[3]) or match[4].startswith(("不是", "否", "不是说"))):
+            return None
+        if entries and (match[2] != entries[0][2] or match[3] not in ("", entries[0][3])):
+            return None
+        entries.append(match)
+    if len(entries) >= 2:
+        return entries[0][2], tuple(entry[4] for entry in entries)
+    return None
 
 
 @dataclass
@@ -129,7 +227,8 @@ class Facts:
     other: str = ""
     last_interest: tuple[str, str, bool] | None = None
     names: dict[str, str] = field(default_factory=dict)
-    ordered_pair: tuple[str, str] | None = None
+    ordered_items: tuple[str, ...] = ()
+    order_unit: str = ""
     spoken: str = ""
     positions: dict[str, str] = field(default_factory=dict)
     latest_observation: str = ""
@@ -138,6 +237,12 @@ class Facts:
     event: str = ""
     when: str = ""
     attending: bool = False
+
+    def ordered_value(self, ordinal: re.Match | None) -> str | None:
+        if not ordinal or ordinal[2] not in (self.order_unit, "项", "个"):
+            return None
+        index = _position(ordinal[1]) - 1
+        return self.ordered_items[index] if index < len(self.ordered_items) else None
 
     def record_interest(self, owner: str, value: str, liked: bool) -> None:
         if owner in ("他", "她"):
@@ -160,18 +265,25 @@ class Facts:
 
     def observe(self, text: str) -> str:
         change = ""
+        if ordered := _enumeration(text):
+            self.order_unit, self.ordered_items = ordered
+            return "ordered"
+        if self.ordered_items:
+            if revised := _revised_order(text, self.order_unit, self.ordered_items):
+                self.ordered_items = revised
+                return "ordered"
+            if not _QUESTION.search(text) and len(self.ordered_items) == 2 and _SWAP_PAIR.search(text):
+                first, second = self.ordered_items
+                stated = re.search(r"先[\w·]{0,6}?的([\w·]{1,16})[。！!]*$", text)
+                self.ordered_items = (second, first) if not stated or stated[1] == second else ()
+                return "ordered"
+            # An elliptical follow-up belongs to a live conversational sequence only.
+            if not self.ordered_value(_ORDER_FOLLOW.fullmatch(text)):
+                self.ordered_items = ()
         if not _QUESTION.search(text):
             if names := _names(text):
                 self.names.update(names)
                 return "named"
-            if pair := _ORDERED_PAIR.search(text):
-                self.ordered_pair = (pair[1], pair[2])
-                return "ordered"
-            if self.ordered_pair and _SWAP_PAIR.search(text):
-                first, second = self.ordered_pair
-                stated = re.search(r"先[\w·]{0,6}?的([\w·]{1,16})[。！!]*$", text)
-                self.ordered_pair = (second, first) if not stated or stated[1] == second else None
-                return "ordered"
             if spoken := _SPOKEN.search(text):
                 self.spoken = spoken[1]
                 return "spoken"
@@ -290,7 +402,10 @@ def recall(text: str, history: list[str], *, previous_pair: tuple[str, str] | No
             if len(mine) == len(others) == 1:
                 owner, value = others[0]
                 return f"你{owner}爱{value}，你喜欢{mine[0]}。"
-    change = facts.observe(text) if not _QUESTION.search(text) else ""
+    statement = _before_order_query(text) if "第" in text else text
+    update = facts.ordered_items and statement != text and _revised_order(
+        statement, facts.order_unit, facts.ordered_items)
+    change = facts.observe(text) if update or not _QUESTION.search(text) or _enumeration(text) else ""
     if change == "named":
         return "，".join(f"{obj}叫{name}" for obj, name in _names(text).items()) + "。"
     if facts.names and _QUESTION.search(text):
@@ -306,14 +421,19 @@ def recall(text: str, history: list[str], *, previous_pair: tuple[str, str] | No
         if match := re.fullmatch(r"(?:我家|我的)?([\w·]{1,10}?)(?:现在)?叫什么(?:名字)?[？?]?", text):
             if match[1] in facts.names:
                 return facts.names[match[1]] + "。"
-    if change == "ordered":
-        if not facts.ordered_pair:
-            return "那现在的先后顺序我还没听准。"
-        return f"先是{facts.ordered_pair[0]}，然后是{facts.ordered_pair[1]}。"
-    if facts.ordered_pair and _QUESTION.search(text) and "待办" not in text:
-        if ordinal := re.search(r"第([一二])个(?:是|[\w·]{1,6}的是)(?:什么|哪)", text):
-            value = facts.ordered_pair[0 if ordinal[1] == "一" else 1]
+    if facts.ordered_items and "待办" not in text:
+        ordinal = _ORDER_FOLLOW.fullmatch(text)
+        if not ordinal and _QUESTION.search(text):
+            ordinal = _ORDER_QUERY.search(text) or _ORDER_FOLLOW.fullmatch(_END.split(text)[-1])
+        if value := facts.ordered_value(ordinal):
             return value if re.search(r"只(?:答|说|回)", text) else value + "。"
+    if change == "ordered":
+        if not facts.ordered_items:
+            return "那现在的先后顺序我还没听准。"
+        names = "、".join(facts.ordered_items)
+        if _QUESTION.search(text) and _COMPARISON.search(text):
+            return f"你在比较{names}。只看名字，我还没法判断。"
+        return f"按你说的顺序是{names}。"
     if change == "spoken":
         return f"哎呀，脱口而出的是“{facts.spoken}”啊。"
     if facts.spoken and _QUESTION.search(text) and re.search(r"我.{0,8}(?:说成|脱口而出)", text):

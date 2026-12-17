@@ -16,7 +16,7 @@ from apps.deskpet.backend.notice_bindings import Binding, SourceIndex
 from functools import cached_property
 from apps.deskpet.backend.notice_requests import channel_changes, is_prepared, prepared_request, response_binding, topic_request
 from apps.deskpet.backend.notice_sequences import connect
-from apps.deskpet.backend.notice_records import Records, collect_records
+from apps.deskpet.backend.notice_records import Records, assignment_fields, collect_records
 from apps.deskpet.backend.notice_decisions import may_resolve, resolve as resolve_instructions
 
 
@@ -67,6 +67,10 @@ _NEGATED_DIRECTIVE = re.compile(
 _CLOSED = re.compile(r"(?:已(?:经)?|现已)(?:完成|结束|收齐|收回|提交|上传|保存|签字|交了|发了|作废|取消|失效)|不用(?:再|重新|回复|提交)|无需(?:再|重新|回复|提交)|不用了")
 _INFORMATION = re.compile(r"仅供参考|只供参考|只是参考|看看就行|仅作参考|以.*为准|只是样张|是上次|是前年的|已整理好了")
 _HEADERS = {"事项", "截止时间", "截止日期", "交付事项", "提交事项", "交付物", "任务", "待办", "task", "action", "deliverable"}
+# A bare field-change label names the section, even if the field begins with
+# an action verb. Do not match a revision value, a document object or a request.
+_FIELD_CHANGE_HEADING = re.compile(
+    r"[\u4e00-\u9fff]{0,16}(?:时间|日期|时段|地点|负责人|截止)(?:变更|调整|修订|更正|更新)[:：]?")
 _TABLE_HEADER = re.compile(r"^(?:截止(?:日期|时间)?|提交截止|提交格式|演示时间|格式|地点|负责人|日期|deadline|due date)\s*$", re.I)
 _NUMBERED = re.compile(r"^(?:[-•●▪]\s*|(?:\(?\d+\)?[、.)]|[一二三四五六七八九十]+、)\s*)")
 _TITLE_PREFIX = re.compile(r"^【[^】\n]{1,30}】\s*")
@@ -129,6 +133,7 @@ class ActionClause:
     timing_evidence: str = ""
     shift: timedelta | None = None
     planned: str = ""
+    needs_review: bool = False
 
 
 _REQUIRED_OBJECT = re.compile(r"([\w·-]{1,26}?(?:表|单|材料|资料|文件|报告|作业|稿|照片|回执|清单|证明|申请|记录))(?:还是|仍然|仍)?(?:需要|要|得)(?:提交|上交|交)")
@@ -143,6 +148,12 @@ def _required_object(text: str) -> str | None:
     return None
 
 
+_AFTER_STEP = re.compile(
+    r"^(?!请|麻烦|如果|等|只有|不要|不用|已|曾)"
+    r"(?P<event>(?:[\u4e00-\u9fff·]{2,30}(?:以后|之后)|"
+    r"[\u4e00-\u9fff·]{1,12}完[\u4e00-\u9fff·]{1,16}后))[，,]\s*")
+
+
 def _request_clauses(sentence: str) -> Iterator[str]:
     sentence = _NUMBERED.sub("", sentence.strip())
     if _INACTIVE_LABEL.match(sentence):
@@ -151,10 +162,27 @@ def _request_clauses(sentence: str) -> Iterator[str]:
         yield _CANCEL_LABEL.sub("取消", sentence)
         return
     if re.match(r"^(?:请)?不要(?!忘)", sentence):
-        yield sentence
+        # An explicit new addressee starts its own request, unlike a coordinated
+        # object inside the negative directive.
+        before, *after = re.split(r"[，,]\s*(?=(?:但|不过)?(?:请你|麻烦你|你只需|你负责))",
+                                  sentence, maxsplit=1)
+        yield before
+        if after:
+            yield from _request_clauses(after[0])
         return
     if CONDITION.match(sentence):
         yield sentence
+        return
+    if step := _AFTER_STEP.match(sentence):
+        # The first comma separates a prerequisite from its dependent action,
+        # not two requests. Later independent requests retain their own scope.
+        first, *rest = _NEW_REQUEST.split(sentence[step.end():], maxsplit=1)
+        head = re.split("[，,]", first, maxsplit=1)[0]
+        if not (_NON_ORDER.search(head) or _is_background(head)) and (
+                _REQUEST.match(head) or head.startswith(("把", "将")) or _action_title(head)):
+            yield step[0] + first
+        if rest:
+            yield from _request_clauses(rest[0])
         return
     # A dated instruction after a handover belongs to the new assignee.
     if re.match(r"^(?:你|请你|麻烦你)(?:来)?(?:接手|接替|接一下)", sentence):
@@ -221,7 +249,7 @@ def _cancellation_target(clause: str) -> str | None:
     if not match or re.search(r"通知.{1,12}取消$", clause):
         return None
     target = (match[1] or match[2]).strip(" ，,")
-    return target if _action_title(target) else None
+    return target if _action_title(target) or _physical_request(target) else None
 
 
 def cancelled_request_key(clause: str) -> str | None:
@@ -256,6 +284,10 @@ _HEADING = re.compile(
 _EXAMPLE = re.compile(r"^(?:以下|[^，。；:：]{0,8}培训|教材|模板|填写示例).{0,18}(?:示例|样例|不用照做|不需要照做)|^(?:示例|样例|样本|例如)(?:要求)?[:：]")
 _ACTUAL = re.compile(r"^(?:本轮|本次)?(?:实际|正式|本次要求|最新通知|更正)")
 _RETRACTION = re.compile(r"^([^，,。]{1,28}?)(?:不用|不必|无需|无须)(?:再)?(?:提交|上传|交|发)了?$")
+_WITHDRAW_PREVIOUS = re.compile(
+    r"(?:(?:取消|撤回)(?:这件事|上一条|刚才那条)|"
+    r"(?:这件事|上一条|刚才那条|后来|刚才|现在)?(?:已|已经)?(?:取消|撤回|作废)了?)"
+)
 
 
 _COMPLETED = re.compile(r"([^，,。]{2,20})已(?:经)?(提交|上传|发送|归还|交回|领取)(?:完毕|成功|了)?")
@@ -428,7 +460,7 @@ def _addressed_body(sentence: str, reader: str, participants) -> str:
     return _SALUTATION.sub("", body)
 
 
-def normalize_pasted_prose(text: str) -> str:
+def normalize_pasted_prose(text: str, *, field_lines=None) -> str:
     """Rejoin Chinese prose split at the text column, preserving new tasks and lists."""
     if "\n" not in text:
         return text
@@ -437,9 +469,16 @@ def normalize_pasted_prose(text: str) -> str:
     prose = width >= 24 and sum(len(line.strip()) >= width * 0.72 for line in lines) >= 2
     if not prose and not any(_NEGATIVE_WRAP.search(line.rstrip()) for line in lines[:-1]):
         return text
+    # A flattened table can use spaces instead of visible separators. Preserve
+    # physical row boundaries before the prose wrap heuristic loses them.
+    if field_lines is None:
+        field_lines = assignment_fields(text)
     result = [lines[0]]
     for left, right in zip(lines, lines[1:]):
         before, after = left.strip(), right.strip()
+        if before.rstrip("。；;") in field_lines or after.rstrip("。；;") in field_lines:
+            result.append(right)
+            continue
         if (_NEGATIVE_WRAP.search(before) and ACTION.match(after) and
                 not any(c in left + right for c in ("|", "\t"))):
             result[-1] = result[-1].rstrip()
@@ -678,6 +717,14 @@ _HEAD_TIME = re.compile(r"^((?:今天|明天|后天|下周[一二三四五六日
 _PRECONDITION = re.compile(r"^((?:如果|若|要是|只有|等到?)[^，,。]{3,36})[，,]\s*(?:你?[才再就])?")
 _DISPOSAL_PREFIX = re.compile(r"^(?:麻烦你?|请你?|你(?:这边)?)(?:只(?:要|需)?|仅)?(?:帮我|负责|要|直接)?(?=把|将)")
 _UNCHANGED = re.compile(r"[^，,。；]{1,24}留在?原[处地](?:不动)?$")
+_PLACEMENT_LIMIT = re.compile(
+    r"[^，,。；]{1,24}?(?:(?:仍然?|照旧|依旧|继续)(?:放|留|摆|搁)在[^，,。；]{1,18}|保持原位(?:不动)?)")
+_OPEN_ARGUMENT = re.compile(
+    r"(?:要|该|应该|需)?(?:[\u4e00-\u9fff]{1,4})(?:给|往|到|向)?"
+    r"(?:谁|何处|什么(?:材料|东西)?|哪(?:里|儿|位|个|家|一位)(?:老师|部门|单位|地方|位置|人)?)$")
+_EXEMPT_FOLLOWUP = re.compile(
+    r"[^，,。；]{1,32}?(?:无需|无须|不需要?|不用|不必)(?:再(?:次)?|另(?:行|外)?|重新)?"
+    r"(?:回复|答复|转发|上传|提交|补发|另交|回信|确认)(?:了)?$")
 _DISPOSAL = re.compile(
     r"^(?:麻烦你?|请你?|你(?:帮我|负责|要|直接)?)?(把|将)([^，,。；]{2,44}?)"
     r"([\u4e00-\u9fff]{1,4}(?:到|给|进|回|成|出来|下来|上去|起来|一下))([^，,。；]{0,24})$")
@@ -704,6 +751,49 @@ def same_conditional_request(source: str, clause: str, title: str) -> bool:
     if not actor or re.search(r"和|及|与|或|不|没|由|曾|已|取消|示例|原来", previous):
         return False
     return proposed[1] == premise[1] + actor[1] + premise[2]
+
+
+_MATERIAL_CHANGE = re.compile(
+    r"^(?P<day>(?:今[天晚]|明[天早晚]|后天|(?:下|本)?周[一二三四五六日天])"
+    r"(?:早上|上午|中午|下午|傍晚|晚上|凌晨)?)?"
+    r"(?P<request>请你?|麻烦你?|你(?:先|只需)?|(?:本次|此次)(?:只|仅)?)?"
+    r"(?P<body>把[^，,。；]{2,42}?(?:"
+    r"[\u4e00-\u9fff]{1,3}(?:在|到|入|进|回|给|成|上)[\w·“”《》\- ]{1,28}|"
+    r"[\u4e00-\u9fff]{1,3}(?:掉|完|齐|紧|好|干净|起来|下来|一遍)|"
+    r"(?:涂|染|刷|改)(?:成)?[红橙黄绿青蓝紫黑白灰])"
+    r"(?:[，,].{1,60})?)$"
+)
+
+# An event can be the subject of 等 but cannot become the person assigned the task.
+_EVENT_THEN = re.compile(
+    r"^(?:请你?|麻烦你?|你)?(?P<event>等(?:到)?[^，,。；]{2,32}?|只有在[^，,。；]{2,32}?)"
+    r"[，,]?\s*你?(?:再|才)(?=把|将)"
+)
+
+
+def _event_request(clause: str) -> ActionClause | None:
+    match = _EVENT_THEN.match(clause)
+    if not match or re.search(r"已经|是否|怎么|为什么|说过|示例|转述|取消|撤回|作废|做完了", clause):
+        return None
+    if re.search(rf"(?:[他她我]们?|{_PERSON}|(?:让|叫|改由|交由|安排)[\w·]{{1,10}})$", match["event"]):
+        return None
+    body = clause[match.end():]
+    if not (_physical_request(body) or _new_request("请" + body)):
+        return None
+    return ActionClause(body, clause, planned=match["event"])
+
+
+def _physical_request(clause: str) -> ActionClause | None:
+    """An imperative disposal construction with a destination or observable result."""
+    match = _MATERIAL_CHANGE.fullmatch(clause)
+    if not match:
+        return None
+    head = re.split("[，,]", match["body"], maxsplit=1)[0]
+    if (_NON_ORDER.search(head) or _is_background(head)
+            or re.search(r"不|没|已|是否|怎么|为什么|别人|负责|前者|后者|[吗呢了的着]$|取消|不用做|不必做|作废|示例|说过", head)
+            or re.search(r"取消|作废|算了|不用做|已完成|这件事|不需要做|撤回", clause)):
+        return None
+    return ActionClause(match["body"], clause, timing_evidence=match["day"] or "")
 
 
 def _new_request(clause: str) -> ActionClause | None:
@@ -754,15 +844,20 @@ def find_actions(text: str, *, records: Records | None = None) -> list[ActionCla
     intro = _INTRO.match(text)
     reader = _reader_name(text)
     participants = _participants(text) if reader else set()
-    sentences, changes = _revisions(text, _prepared_sentences(normalize_pasted_prose(text)), records)
-    recover = not any(x in text for x in ("示例", "样例", "反例", "举例", "取消", "撤回"))
+    fields = assignment_fields(text)
+    normalized = normalize_pasted_prose(text, field_lines=fields)
+    sentences, changes = _revisions(text, _prepared_sentences(normalized), records)
     for sentence in sentences:
-        if sentence in changes:
-            if binding := changes[sentence]:
+        # _sentences already scopes multi-line examples. A separate withdrawal
+        # must reach the ordered cancellation pass without disabling its neighbours.
+        recover = not re.search(r"示例|样例|反例|举例|取消|撤回", sentence)
+        if fields.get(sentence) or sentence in changes:
+            binding = fields[sentence].popleft() if fields.get(sentence) else changes[sentence]
+            if binding:
                 for when in binding.sittings or (binding.planned,):
                     actions.append(ActionClause(binding.title, binding.spans[0],
                                                 timing_evidence="截止 " + binding.timing if binding.timing else "",
-                                                planned=when, shift=binding.shift))
+                                                planned=when, shift=binding.shift, needs_review=binding.needs_review))
             previous = ""
             continue
         label = _speaker(sentence, participants)
@@ -810,6 +905,15 @@ def find_actions(text: str, *, records: Records | None = None) -> list[ActionCla
             continue
         if sentence.startswith(("到底谁", "谁说", "是不是", "要不要")):
             continue
+        # An unresolved recipient/object is a question, unless the task itself
+        # is to find the answer. Never discard a preceding affirmative clause.
+        if (_OPEN_ARGUMENT.fullmatch(sentence)
+                and not re.search(r"请|核实|确认|询问|查明|问清|核对|查查|了解|调查", sentence)):
+            previous = ""
+            continue
+        if _EXEMPT_FOLLOWUP.fullmatch(sentence) and not _REQUEST.match(sentence):
+            previous = ""
+            continue
         forward = re.search(r"仅(转给[^，,]+)[，,]不是让你", sentence)
         if forward and len(actions) == 1:
             actions[:] = [ActionClause(forward[1], sentence)]
@@ -822,7 +926,12 @@ def find_actions(text: str, *, records: Records | None = None) -> list[ActionCla
         revision = re.fullmatch(r"(.+?)原定[^，,]+截止[，,]现改为(.+)", sentence)
         if revision:
             sentence = f"{revision[1]}，截止{revision[2]}"
-        if re.search(r"这件事就?算了|不再需要前面那份", sentence):
+        if _WITHDRAW_PREVIOUS.fullmatch(sentence):
+            if actions and previous == actions[-1].evidence:
+                actions.pop()
+            previous = ""
+            continue
+        if re.search(r"这件事(?:就?算了|不用做了|不必做了)|不再需要前面那份", sentence):
             if len(actions) == 1:
                 actions.clear()
             continue
@@ -842,13 +951,18 @@ def find_actions(text: str, *, records: Records | None = None) -> list[ActionCla
                 continue
         previous_date = ""
         period = _HEAD_TIME.match(sentence)
-        if (actions and previous == actions[-1].evidence and _UNCHANGED.fullmatch(sentence)
+        if (actions and previous == actions[-1].evidence
+                and (_UNCHANGED.fullmatch(sentence)
+                     or (_PLACEMENT_LIMIT.fullmatch(sentence)
+                         and re.search(r"(?:把|将).{1,40}(?:到|进|入|放|移|收|拿|摆|装)", actions[-1].title)))
                 and not _NON_ORDER.search(sentence.removeprefix("已经"))):
             last = actions[-1]
             actions[-1] = replace(last, title=last.title + "，" + sentence, evidence=previous + "。" + sentence)
             previous = actions[-1].evidence
             continue
         waiting = _PRECONDITION.match(sentence) if sentence.startswith("等") else None
+        if _AFTER_STEP.match(sentence) and any(sentence + mark in text for mark in ("？", "?")):
+            continue
         for clause in _request_clauses(sentence):
             cleaned = _NUMBERED.sub("", _TITLE_PREFIX.sub("", clause.strip())).strip("：:【】 ")
             if not cleaned:
@@ -942,8 +1056,8 @@ def find_actions(text: str, *, records: Records | None = None) -> list[ActionCla
                     title = move[1:]
             if not title and not binding and recover and ("把" in cleaned or "将" in cleaned or _PRECONDITION.match(cleaned)):
                 if (not any(sentence + q in text for q in ("？", "?"))
-                        and (new := _new_request(cleaned))):
-                    actions.append(replace(new, timing_evidence=period[1] if period else ""))
+                        and (new := _event_request(cleaned) or _new_request(cleaned) or _physical_request(cleaned))):
+                    actions.append(replace(new, timing_evidence=period[1] if period else new.timing_evidence))
                     period = None
             if title:
                 if "把它" in title and CONDITION.match(cleaned):
@@ -1080,10 +1194,12 @@ class NoticeEvidence:
         self.replacements = []
         previous = ""
         sentences, changes = _revisions(text, _sentences(text), records)
+        fields = assignment_fields(text)
         for sentence in sentences:
-            if sentence in changes:
+            if fields.get(sentence) or sentence in changes:
                 self.bound_clauses.add(compact_quote(sentence))
-                if binding := changes[sentence]:
+                binding = fields[sentence].popleft() if fields.get(sentence) else changes[sentence]
+                if binding:
                     for span in binding.spans:
                         self.requests[compact_quote(span)] = binding
                     actions.append(compact_quote(binding.spans[0]))
@@ -1539,6 +1655,22 @@ def _action_title(text: str, previous: str = "") -> str | None:
 
 
 def _plain_title(text: str) -> str | None:
+    if _FIELD_CHANGE_HEADING.fullmatch(text) and not _REQUEST.match(text):
+        return None
+    if step := _AFTER_STEP.match(text):
+        body = text[step.end():]
+        if body.endswith(("吗", "么", "呢")) or _NEGATED_DIRECTIVE.match(body):
+            return None
+        clauses = re.split("[，,]", body, maxsplit=1)
+        limit = ""
+        if len(clauses) == 2 and _NEGATED_DIRECTIVE.match(clauses[1].strip()):
+            body, limit = clauses
+        title = _action_title(body)
+        if not title and (physical := _new_request(body) or _physical_request(body)):
+            title = physical.title
+        if title:
+            return step[0] + title + ("，" + limit if limit else "")
+        return None
     if re.fullmatch(r"请(?:尽快|及时)?给[\w·]{1,10}回执", text) and not _NEGATED_DIRECTIVE.match(text):
         return text.removeprefix("请")
     if is_prepared(text) or exemption_only(text):
@@ -1660,9 +1792,10 @@ def _plain_title(text: str) -> str | None:
     if _NEGATED_DIRECTIVE.match(timed_body) or not ACTION.search(timed_body):
         # The patient and a resultative complement make an addressed 把 construction
         # actionable even when the main verb is outside the keyword recognizer.
-        if (request and request[0] in ("你", "请", "请你", "麻烦你") and
-                re.fullmatch(r"(?:把|将)[\w· -]{2,36}[\u4e00-\u9fff](?:出来|起来|回去|进去|到|在|进|入)[\w· -]{1,28}", timed_body)
-                and not re.search(r"不|别|勿|无需|取消|已经|[吗么了]$", timed_body)):
+        if (request and request[0].strip() in ("你", "请", "请你", "劳驾", "麻烦你", "帮我") and
+                re.fullmatch(r"(?:把|将)[\w· -]{2,36}[\u4e00-\u9fff](?:(?:到|在|进|入)[\w· -]{1,28}"
+                             r"|(?:出来|起来|回去|进去|上去|下来|好|牢|紧|齐|完|清楚)(?:就好)?)", timed_body)
+                and not re.search(r"不|别|勿|无需|取消|已经|负责|示例|是否|[吗么了]$", timed_body)):
             return timed_body.removesuffix("就好")
         return None
     if re.match(r"^(?:无论|未交|等.{1,24}再|.{1,18}后再|恢复后|实际(?:本次|报名)|只缴|最迟|下单前|还.{1,12}原定|给.{1,12}[交发]|.{1,12}(?:组须|必须在|等整理完|请于)|纸质.+(?:交|送)|回执.+发给)", timed_body):

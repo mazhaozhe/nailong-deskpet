@@ -2,8 +2,90 @@
 
 import re
 
-from .chat_context import RELATION
+from .chat_context import RELATION, reported_speech
 from .prompts.conversation import EXPECTATION, title_request
+
+
+_INVITE = re.compile(
+    r"(?:我们|咱们|陪我|来|一起|轮流|接着|一人一句|玩(?:一个|个)?){0,6}"
+    r"(?:(?:编|讲)(?:个|一个)?故事|故事接龙)(?:吧|好吗|吗)?")
+_TURN_ORDER = re.compile(r"(?:(?:我们|咱们)?(?:一人|每人)(?:说|讲|接)?一句|你先(?:来|开始|讲|编|说|开头|起头)(?:一句)?|轮流(?:来|讲|编|说|接))")
+_INITIAL_HERO = re.compile(r"主角(?:是|叫|用)([\w·-]{1,16})|([\w·-]{1,16}?)(?:来)?当主角")
+_LEAVE = re.compile(r"(?:故事|接龙|先|我们|现在|到这里|就){0,5}"
+                    r"(?:停|结束|退出|不玩|不编|不讲|到此为止|收摊)(?:一下|吧|了|故事|接龙)*[。！!]*")
+_NAME = re.compile(r"[\w·-]{1,16}")
+_CHANGE = re.compile(r"(?:把)?主角(?:换成|改成|改为|叫)([\w·-]{1,16})[。！!]*")
+
+
+def _invitation(text: str) -> str | None:
+    """Return the supplied hero, or an empty slot, only for a joint invitation."""
+    if reported_speech(text) or re.search(r"不要|别玩|假如|比如|举例|如果|想起|昨天|[“「]", text):
+        return None
+    clauses = [part.strip() for part in re.split("[，,。！!？?；;：:\n]", text) if part.strip()]
+    if not clauses or len(clauses) > 4:
+        return None
+    if clauses[0] in ("来玩个游戏", "玩个游戏", "我们来玩个游戏"):
+        clauses.pop(0)
+    # Separate invitation, activity and turn-taking. They need not occur in one fixed order.
+    clauses = [re.sub(r"^(?:要不要|能不能|能|可以|想不想|想|咱俩|我想和你|跟我|和我)(?=.*(?:故事|接龙))", "一起", part)
+               .removesuffix("好不好").removesuffix("怎么样") for part in clauses]
+    invitations = [part for part in clauses if _INVITE.fullmatch(part)
+                   or re.fullmatch(r"(?:一起|我们|咱们|陪我|来|玩|个|一个|接|轮流|编|讲|说|一人一句){1,9}"
+                                   r"(?:小?故事(?:接龙)?|接龙(?:游戏)?)(?:吧|吗|呀)?", part)]
+    if len(invitations) != 1:
+        return None
+    invitation, = invitations
+    clauses.remove(invitation)
+    hero = ""
+    joint = re.search("轮流|一起|我们|咱们|陪我|一人一句|接龙", invitation)
+    for part in clauses:
+        if _TURN_ORDER.fullmatch(part):
+            joint = True
+        elif not hero and (match := _INITIAL_HERO.fullmatch(part)):
+            hero = match[1] or match[2]
+        else:
+            return None
+    return hero if joint else None
+
+
+def story_turn(text: str, state: str):
+    """A short collaborative story. State contains only the next slot and fictional hero."""
+    if ("故事" in text or "接龙" in text) and (hero := _invitation(text)) is not None:
+        opening = "好，咱们一人一句。暴雨过后，路边多了一扇小门。"
+        if hero:
+            return f"{opening}{hero}推开了门。门外是哪儿？", "place:" + hero
+        return opening + "谁来当主角？", "hero"
+    if not state:
+        return None
+    if _LEAVE.fullmatch(text) or re.fullmatch(
+            r"(?:先|咱们|我们|还是|就)*(?:不(?:想|用)?(?:玩|接|编|讲)|暂停|停下|退出|结束)"
+            r"(?:这个|这段|讲|编|玩|故事|接龙|游戏|了|吧|啦|一下)*[。！!]*", text):
+        return "好，故事就停在这里。", ""
+    speaker = state.removeprefix("place:") if state.startswith("place:") else ""
+    if reported_speech(text) or re.match(r"^(?:故事里|主角|角色|台词)", text) or (speaker and text.startswith(speaker)
+                                 and re.match(r"(?:说|问|喊)", text[len(speaker):])):
+        # Keep the turn private, without treating a character's words as an
+        # instruction, a real lookup, or the answer to our outstanding question.
+        prompt = "谁来当主角？" if state == "hero" else "门外是哪儿？"
+        return f"这句留在故事里。{prompt}", state
+    if re.search(r"批准|交易|下单|打开|写报告|导出|提醒|记住|叫我", text):
+        return "我先停下故事。没有执行操作，也没有更改偏好。", ""
+    if re.search(r"待办|清单|话题|我想|我今天|不想|难过|我好累|别问|只想|忘掉|偏好|[？?]", text):
+        return None
+    change = _CHANGE.fullmatch(text)
+    value = change[1] if change else text.rstrip("。！!")
+    if not change and state == "hero":
+        value = re.sub(r"^(?:主角(?:叫|是|用)|就叫|让|我选)", "", value).removesuffix("当主角")
+    elif not change and state.startswith("place:"):
+        value = re.sub(r"^(?:门外|外面|门后)(?:是|有)", "", value)
+    if not _NAME.fullmatch(value):
+        return None
+    if change or state == "hero":
+        lead = "换好主角了。" if change else ""
+        return f"{lead}{value}推开小门，门后吹来一阵风。轮到你了，门外是哪儿？", "place:" + value
+    if state.startswith("place:"):
+        return f"原来是{value}！{state[6:]}在门边挂了一只风铃，以后听见铃响，就能找到回家的路了。", ""
+    return None
 
 _WEATHER = re.compile(r"天气|下雨|下雪")
 _QUERY = re.compile(r"查|预报|会不会|有没有|是否|如何|怎么样|怎样|吗|[?？]")

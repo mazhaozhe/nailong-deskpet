@@ -19,7 +19,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 # ===========================================================================
@@ -220,6 +220,7 @@ class ChatReply(BaseModel):
     契约：本 schema 只在 apps.deskpet.backend.api 的 /chat 路由里
     经 gateway.invoke() 使用（单次调用、工具表 0、不联网、不注册工具）。
     """
+    _followup: str = PrivateAttr(default="")
     reply: str = Field(..., description="给用户看的一句话回复（≤120 字，口语化）")
     mood: str = Field(
         "calm",
