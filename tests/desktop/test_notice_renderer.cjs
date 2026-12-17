@@ -330,6 +330,65 @@ test('删除落库后先刷新可能已扣分的亲密度，再决定表现档�
   assert.deepEqual(played, [['delete',99.5]]);
 });
 
+test('一句话补待办只替换自动值，手动清空和过期回复不被覆盖', async () => {
+  const nodes = {
+    '#voiceText': { value: '周二取陶碗' }, '#voiceHint': { classList: { add() {}, remove() {} } },
+    '#voiceParse': {}, '#todoDeadline': { value: '' }, '#todoTitle': { value: '' }
+  };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: s => nodes[s] });
+  let finish;
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    api: { post() { return new Promise(resolve => { finish = resolve; }); } },
+    feedback() {}, manualTodoFields: new Set(), voiceVersion: 0
+  });
+  async function respond(data) {
+    const task = app.parseVoice();
+    finish({ data });
+    await task;
+  }
+  await respond({ title: '取陶碗', deadline: '2031-02-04T15:20:00+08:00' });
+  assert.ok(nodes['#todoDeadline'].value);
+  nodes['#voiceText'].value = '回信';
+  await respond({ title: '回信' });
+  assert.equal(nodes['#todoDeadline'].value, '');
+  app.manualTodoFields.add('todoDeadline');
+  await respond({ title: '回信', deadline: '2031-02-05T15:20:00+08:00' });
+  assert.equal(nodes['#todoDeadline'].value, '');
+  const waiting = app.parseVoice();
+  nodes['#voiceText'].value = '翻译文章';
+  app.voiceVersion++;
+  finish({ data: { title: '旧任务' } });
+  await waiting;
+  assert.equal(nodes['#todoTitle'].value, '回信');
+  assert.equal(nodes['#voiceParse'].disabled, false);
+});
+
+test('添加响应断开后重试复用编号，下一次同名新增使用独立编号', async () => {
+  const controls = { '#todoTitle': { value: '取夹子' }, '#todoDeadline': { value: '' }, '#todoGap': { value: '' } };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: s => controls[s] });
+  const ids = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    api: { async post(path, req) {
+      ids.push(req.request_id);
+      if (ids.length === 1) throw Error('lost');
+    } },
+    feedback() {}, loadGrowth() {}, loadTodos() {}
+  });
+  await assert.rejects(app.addTodo(), /lost/);
+  await Promise.all([app.addTodo(), app.addTodo()]);
+  assert.equal(ids.length, 2);
+  assert.ok(ids[0]);
+  assert.equal(ids[0], ids[1]);
+  controls['#todoTitle'].value = '取夹子';
+  await app.addTodo();
+  assert.notEqual(ids[1], ids[2]);
+});
+
+test('收不到待办编号时不把成功状态当成已交付', async () => {
+  const api = documentApi(async () => ({ ok: true, async json() { return {}; } }));
+  await assert.rejects(api.post('/todos', { title: '取夹子' }), /回执/);
+});
+
 test('补一条只在写入成功后反馈，提醒命令独立播放，不新增待办', async () => {
   const controls = { '#todoTitle': { value: '核对' }, '#todoDeadline': { value: '' }, '#todoGap': { value: '' } };
   const { DeskpetApp } = documentRenderer(undefined, { querySelector: s => controls[s] });

@@ -41,6 +41,28 @@ def _bullet_style(indent: int) -> str:
     return "List Bullet"
 
 
+def write_checklist(stream, title, items):
+    """Treat every user value as literal text, including embedded lines and Markdown."""
+    from docx import Document
+    from docx.shared import Pt
+    from . import clock
+    from .models import TodoStatus
+
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(11)
+    if title:
+        doc.add_heading(title, level=0)
+    for todo in items:
+        p = doc.add_paragraph(style=_bullet_style(0))
+        p.add_run("✓ " if todo.status == TodoStatus.DONE else "□ ")
+        p.add_run(todo.title).bold = True
+        when = clock.format_local_deadline(todo.deadline) if todo.deadline else None
+        for label, value in (("截止", when), ("时间备注", todo.time_hint), ("还差", todo.gap)):
+            if value:
+                doc.add_paragraph(f"{label}：{value}", style=_bullet_style(2))
+    doc.save(stream)
+
+
 def markdown_to_docx(markdown_path: str, output_path: str,
                      title: str = "") -> str:
     """Markdown 文件 → 排版好的 Word 文档。纯函数，确定性输出。

@@ -79,6 +79,7 @@ SEARCH_ALLOWED_HOSTS = {
 
 # 系统提示词（桌宠专用；注入面口径见 §2.D）
 _allow_search = ContextVar("deskpet_allow_search", default=True)
+_active_thread = ContextVar("deskpet_agent_thread", default=None)
 _style = ContextVar("deskpet_style", default="")
 
 
@@ -373,7 +374,7 @@ class AgentRuntime:
                 wrapped.append(self._audit_wrap(t))
         # 桌宠自有工具（不共用 apps/agent/tools 注册表，避免影响其它入口）
         wrapped.append(self._audit_wrap(_build_open_url_tool()))
-        tools = wrapped + rag_tools
+        tools = wrapped + [self._audit_wrap(t) for t in rag_tools]
         self._tool_names = [t.name for t in tools]
         _audit("agent_tools_confirmed", count=len(tools), tools=self._tool_names)
         return tools
@@ -405,16 +406,20 @@ class AgentRuntime:
 
         return search_web
 
-    @staticmethod
-    def _audit_wrap(t: Any) -> Any:
+    def _audit_wrap(self, t: Any) -> Any:
         """所有工具调用写审计日志（§2.D：name / 参数脱敏 / 结果状态）。"""
         from langchain.tools import tool as lc_tool
 
         @lc_tool(args_schema=t.args_schema)
         async def wrapped(**kwargs: Any) -> str:
             """审计包装：行为与原工具一致，仅多记一条审计。"""
-            args_json = _mask_secrets(
-                json.dumps(kwargs, ensure_ascii=False, default=str))
+            # A permission change may have occurred after the model chose a tool.
+            # Recheck at the actual execution boundary, including resumed approvals.
+            thread = _active_thread.get()
+            if (not thread or thread not in self._threads.values()
+                    or settings.get_switch() == settings.SWITCH_OFF or not self.get_mode()):
+                raise RuntimeError("会话或权限已变更，工具未执行。")
+            args_json = sorted(kwargs)
             try:
                 out = await t.ainvoke(kwargs)
             except Exception as exc:
@@ -423,8 +428,7 @@ class AgentRuntime:
                        error=_strip_secrets_from_error(
                            f"{type(exc).__name__}: {exc}")[:200])
                 raise
-            _audit("tool_call", tool=t.name, args=args_json, status="ok",
-                   result_head=_mask_secrets(str(out))[:200])
+            _audit("tool_call", tool=t.name, args=args_json, status="ok")
             return out
 
         # 审计包装下的名字与说明必须与原工具一致（HITL 按名匹配 + 模型按说明选工具）
@@ -449,7 +453,7 @@ class AgentRuntime:
             ModelCallLimitMiddleware,
             ToolCallLimitMiddleware,
             ToolErrorMiddleware,
-            ToolRetryMiddleware,
+            wrap_model_call,
         )
         from langchain_deepseek import ChatDeepSeek
         from langgraph.checkpoint.memory import InMemorySaver
@@ -484,6 +488,23 @@ class AgentRuntime:
             for name in APPROVAL_TOOLS
         }
 
+        @wrap_model_call
+        async def account_model(request, handler):
+            # Graph results include checkpoint history. Only the provider response
+            # for this individual call can introduce a new billable event.
+            async with cost.transmission():
+                if (not self.get_mode() or settings.get_switch() == settings.SWITCH_OFF
+                        or _active_thread.get() not in self._threads.values()):
+                    raise RuntimeError("会话或权限已变更，未发送。")
+                caps = settings.get_cost_caps()
+                if reason := cost.blocked_reason(caps.get("daily_yuan")):
+                    raise RuntimeError(reason)
+                answer = await handler(request)
+                charged = self._record_message_costs(answer.result)
+                if caps.get("per_call_yuan") is not None and charged > caps["per_call_yuan"]:
+                    raise RuntimeError("单次成本已超上限，停止后续操作。")
+                return answer
+
         @dynamic_prompt
         def conversation_style(request):
             last = request.messages[-1] if request.messages else None
@@ -499,10 +520,8 @@ class AgentRuntime:
             ToolCallLimitMiddleware(run_limit=TOOL_RUN_LIMIT,
                                     exit_behavior="continue"),
             ToolErrorMiddleware(on_tool_error),
-            ToolRetryMiddleware(max_retries=3,
-                                retry_on=(ConnectionError, TimeoutError),
-                                backoff_factor=2.0, initial_delay=1.0,
-                                max_delay=15.0, jitter=True),
+            # An action whose result timed out may have executed. Never replay it implicitly.
+            account_model,
             HumanInTheLoopMiddleware(interrupt_on=interrupt_on),
         ]
 
@@ -513,6 +532,7 @@ class AgentRuntime:
             middleware=middleware,
             checkpointer=InMemorySaver(),   # HITL 中断恢复必须带 checkpointer
         )
+        agent._deskpet_metered = True
         _audit("agent_built", model=self._model_name,
                tools=self._tool_names,
                middleware=[type(m).__name__ for m in middleware])
@@ -541,6 +561,10 @@ class AgentRuntime:
     # ------------------------------------------------------------------
     # 成本记账：真实 usage_metadata → cost.record_usage 同一账本
     # ------------------------------------------------------------------
+    def _settle_legacy(self, result: dict, thread_id: str):
+        if not result.get("_deskpet_metered"):
+            self._record_message_costs(result.get("messages", []), thread_id)
+
     def _record_message_costs(self, messages: list, thread_id: str = "") -> float:
         total = 0.0
         for msg in messages:
@@ -626,14 +650,35 @@ class AgentRuntime:
                 or settings.get_switch() == settings.SWITCH_OFF):
             raise RuntimeError("会话或权限已变更，未发送。")
         daily = settings.get_cost_caps().get("daily_yuan")
-        if daily is not None and cost.today_cost_yuan() >= daily:
-            raise RuntimeError("今日成本已达每日上限，未发送。")
+        if reason := cost.blocked_reason(daily):
+            raise RuntimeError(reason)
         if approval_time is not None and time.monotonic() - approval_time >= APPROVAL_TTL_SECONDS:
             raise RuntimeError("审批已超时，操作未执行。")
         if new_turn:
             self.session_calls += 1
             _audit("agent_chat_start", thread_id=thread_id)
-        return await start()
+        graph = self._agent
+        metered = getattr(graph, "_deskpet_metered", False) is True
+        token = _active_thread.set(thread_id)
+        try:
+            result = await start()
+            if isinstance(result, dict) and metered:
+                result = {**result, "_deskpet_metered": True}
+            return result
+        finally:
+            _active_thread.reset(token)
+            if thread_id not in self._threads.values():
+                self._drop_checkpoint(graph, thread_id)
+
+    @staticmethod
+    def _drop_checkpoint(graph, thread_id):
+        saver = getattr(graph, "checkpointer", None)
+        remove = getattr(saver, "delete_thread", None)
+        if callable(remove):
+            try:
+                remove(thread_id)
+            except Exception as exc:
+                _audit("checkpoint_cleanup_failed", error=type(exc).__name__)
 
     def _retire_interrupted(self, thread_id: str) -> None:
         # A consumed approval cannot be resumed by the next independent turn.
@@ -642,13 +687,14 @@ class AgentRuntime:
             for key, current in self._threads.items():
                 if current == thread_id:
                     del self._threads[key]
+                    self._drop_checkpoint(self._agent, thread_id)
                     break
 
     async def _reject_expired(self, thread_id: str, decisions: list[dict]):
         # A reject can still cause another model turn. Never grant new network
         # permissions or bypass the daily limit for background cleanup.
         daily = settings.get_cost_caps().get("daily_yuan")
-        if daily is not None and cost.today_cost_yuan() >= daily:
+        if reason := cost.blocked_reason(daily):
             self._retire_interrupted(thread_id)
             return
         token = _allow_search.set(False)
@@ -657,7 +703,7 @@ class AgentRuntime:
                 self._dispatch(thread_id, lambda: self._resume(thread_id, decisions)),
                 timeout=WALL_CLOCK_SECONDS)
             if isinstance(result, dict):
-                self._record_message_costs(result.get("messages", []), thread_id)
+                self._settle_legacy(result, thread_id)
         except (Exception, CancelledError):
             self._retire_interrupted(thread_id)
             raise
@@ -719,10 +765,8 @@ class AgentRuntime:
         # 每日成本上限：与 gateway 同一账本、同一口径，超限降级给原因
         caps = settings.get_cost_caps()
         daily = caps.get("daily_yuan")
-        if daily is not None and cost.today_cost_yuan() >= daily:
-            return self._degraded(
-                f"今日成本 {cost.today_cost_yuan():.4f} 元已达每日上限"
-                f" {daily} 元，Agent 已自动降级停手")
+        if reason := cost.blocked_reason(daily):
+            return self._degraded(reason)
 
         thread_id = self.thread_key(uid, session_id)
 
@@ -750,8 +794,8 @@ class AgentRuntime:
                 return self._degraded("会话或权限已变更，未发送。")
             # 该 thread 上有超时审批 → 先按默认拒绝清账
             if await self._expire_stale(thread_id):
-                if daily is not None and cost.today_cost_yuan() >= daily:
-                    return self._degraded("今日成本已达每日上限，Agent 已停手")
+                if reason := cost.blocked_reason(daily):
+                    return self._degraded(reason + "，Agent 已停手")
 
             if not still_active():
                 return self._degraded("会话或权限已变更，未发送。")
@@ -763,17 +807,22 @@ class AgentRuntime:
                     self._dispatch(thread_id, lambda: agent.ainvoke(payload, config), new_turn=True),
                     timeout=WALL_CLOCK_SECONDS)
             except asyncio.TimeoutError:
+                self._retire_interrupted(thread_id)
                 _audit("agent_chat_timeout", thread_id=thread_id,
                        seconds=WALL_CLOCK_SECONDS)
                 return self._degraded(
                     f"本次 Agent 调用超过 {WALL_CLOCK_SECONDS} 秒墙钟上限，"
                     "已明确结束（fail-closed），没有静默挂住")
+            except CancelledError:
+                self._retire_interrupted(thread_id)
+                raise
             except Exception as exc:
+                self._retire_interrupted(thread_id)
                 kind_text = _strip_secrets_from_error(f"{type(exc).__name__}: {exc}")
                 _audit("agent_chat_error", thread_id=thread_id, error=kind_text)
                 return self._degraded(f"Agent 调用失败：{kind_text}")
             if not still_active():
-                self._record_message_costs(result.get("messages", []), thread_id)
+                self._settle_legacy(result, thread_id)
                 return self._degraded("会话已更新，旧回复已丢弃。")
             return await self._finish_run(result, uid, thread_id, receipt)
         finally:
@@ -784,7 +833,7 @@ class AgentRuntime:
     async def _finish_run(self, result: dict, uid: str, thread_id: str,
                           receipt: tuple[str, str | None] | None = None) -> dict:
         messages = list(result.get("messages", []))
-        self._record_message_costs(messages, thread_id)
+        self._settle_legacy(result, thread_id)
         hitl = self._drain_interrupts(result)
         if hitl is not None:
             approval_id = uuid.uuid4().hex
@@ -888,8 +937,8 @@ class AgentRuntime:
             return {"status": "rejected_timeout",
                     "reply": "审批已超时，操作未执行。", "source": "rule"}
         daily = settings.get_cost_caps().get("daily_yuan")
-        if daily is not None and cost.today_cost_yuan() >= daily:
-            return self._degraded("今日成本已达每日上限，未恢复审批")
+        if reason := cost.blocked_reason(daily):
+            return self._degraded(reason + "，未恢复审批")
         if not self._busy.acquire(blocking=False):
             return self._degraded("Agent 正在执行其它调用，请稍后重试审批")
         # 先消费（一次性），再恢复：恢复中抛错也不能让同一 approval_id 过闸两次
@@ -905,11 +954,14 @@ class AgentRuntime:
                 return {"status": "degraded",
                         "degrade_reason": "Agent 运行时已被重置，审批失效"}
             try:
-                result = await asyncio.wait_for(
-                    self._dispatch(book["thread_id"], lambda: self._resume(
-                        book["thread_id"], [{"type": d} for d in decisions]),
-                        approval_time=book["created_mono"]),
-                    timeout=WALL_CLOCK_SECONDS)
+                receipt = book.get("growth_receipt")
+                operation_id = f"{uid}/agent/{receipt[1]}" if receipt and receipt[1] else None
+                with cost.operation(operation_id):
+                    result = await asyncio.wait_for(
+                        self._dispatch(book["thread_id"], lambda: self._resume(
+                            book["thread_id"], [{"type": d} for d in decisions]),
+                            approval_time=book["created_mono"]),
+                        timeout=WALL_CLOCK_SECONDS)
             except asyncio.TimeoutError:
                 self._retire_interrupted(book["thread_id"])
                 return {"status": "degraded",
@@ -927,7 +979,7 @@ class AgentRuntime:
             operation_id = f"{uid}/agent/{receipt[1]}" if receipt and receipt[1] else None
             with cost.operation(operation_id):
                 if book["thread_id"] not in self._threads.values():
-                    self._record_message_costs(result.get("messages", []), book["thread_id"])
+                    self._settle_legacy(result, book["thread_id"])
                     return self._degraded("会话已更新，旧回复已丢弃。")
                 return await self._finish_run(result, uid, book["thread_id"], receipt)
         finally:
@@ -964,6 +1016,8 @@ class AgentRuntime:
                      if key[0] == uid and (session_id is None or key[1] == session_id)}
             if session_id is not None:
                 stale.add(f"{uid}:{session_id}")
+            for thread in stale:
+                self._drop_checkpoint(self._agent, thread)
             for approval, book in list(self._pending.items()):
                 if book["uid"] == uid and (session_id is None or book["thread_id"] in stale):
                     self._pending.pop(approval, None)

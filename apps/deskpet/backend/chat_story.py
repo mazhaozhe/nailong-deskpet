@@ -62,7 +62,9 @@ def story_turn(text: str, state: str):
             r"(?:这个|这段|讲|编|玩|故事|接龙|游戏|了|吧|啦|一下)*[。！!]*", text):
         return "好，故事就停在这里。", ""
     speaker = state.removeprefix("place:") if state.startswith("place:") else ""
-    if reported_speech(text) or re.match(r"^(?:故事里|主角|角色|台词)", text) or (speaker and text.startswith(speaker)
+    change = _CHANGE.fullmatch(text)
+    setting = change or (state == "hero" and _INITIAL_HERO.fullmatch(text.rstrip("。！!")))
+    if reported_speech(text) or (not setting and re.match(r"^(?:故事里|主角|角色|台词)", text)) or (speaker and text.startswith(speaker)
                                  and re.match(r"(?:说|问|喊)", text[len(speaker):])):
         # Keep the turn private, without treating a character's words as an
         # instruction, a real lookup, or the answer to our outstanding question.
@@ -72,7 +74,6 @@ def story_turn(text: str, state: str):
         return "我先停下故事。没有执行操作，也没有更改偏好。", ""
     if re.search(r"待办|清单|话题|我想|我今天|不想|难过|我好累|别问|只想|忘掉|偏好|[？?]", text):
         return None
-    change = _CHANGE.fullmatch(text)
     value = change[1] if change else text.rstrip("。！!")
     if not change and state == "hero":
         value = re.sub(r"^(?:主角(?:叫|是|用)|就叫|让|我选)", "", value).removesuffix("当主角")

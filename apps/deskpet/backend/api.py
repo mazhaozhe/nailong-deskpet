@@ -133,10 +133,12 @@ def list_todos(request: Request) -> TodoListResponse:
 @router.post("/todos", response_model=TodoResponse)
 async def create_todo(req: TodoCreate, request: Request,
                       conn=Depends(get_conn)) -> TodoResponse:
-    item = storage.create_todo(
-        conn, _uid(request),
-        title=req.title, deadline=req.deadline, gap=req.gap,
-        source=req.source)
+    try:
+        item = storage.create_todo(
+            conn, _uid(request), title=req.title, deadline=req.deadline, gap=req.gap,
+            source=req.source, request_id=str(req.request_id) if req.request_id else None)
+    except storage.ConfirmationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     return TodoResponse(data=item)
 
 
@@ -260,34 +262,78 @@ async def parse_notice_bundle(request: Request, mode: Literal["standard", "agent
     from .notice_document_service import bundle_events
     from .notice_documents import DOCUMENT_SUFFIXES
 
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > _MAX_NOTICE_UPLOAD_BYTES:
-            raise HTTPException(413, "本次材料超过 50 MB。")
-        body.extend(chunk)
+    parts = []
+    header = bytearray()
+    started = clock.real_now()
+    digest = sha256(f"v3.1/{clock.shanghai_date(started)}\n".encode())
+    manifest = None
+    received = 0
+    remaining = 0
+    stream = None
+
+    def close_parts():
+        for _, file in parts:
+            file.close()
+
     try:
-        header_end = body.index(b"\n")
-        meta = json.loads(body[:header_end])
-        text, files = meta["text"], meta["files"]
-        if (meta["version"] != 1 or not isinstance(text, str) or not isinstance(files, list)
-                or not 1 <= len(files) <= 32):
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > _MAX_NOTICE_UPLOAD_BYTES:
+                raise HTTPException(413, "本次材料超过 50 MB。")
+            digest.update(chunk)
+            if manifest is None:
+                pos = chunk.find(b"\n")
+                header.extend(chunk if pos < 0 else chunk[:pos])
+                if pos < 0:
+                    continue
+                meta = json.loads(header)
+                header.clear()
+                text, manifest = meta["text"], meta["files"]
+                if (meta["version"] != 1 or not isinstance(text, str) or not isinstance(manifest, list)
+                        or not 1 <= len(manifest) <= 32):
+                    raise ValueError
+                for entry in manifest:
+                    name, size = entry["name"], entry["size"]
+                    if (not isinstance(name, str) or not 1 <= len(name) <= 255
+                            or re.search(r"[\\/:\x00-\x1f]", name) or Path(name).suffix.lower() not in DOCUMENT_SUFFIXES
+                            or type(size) is not int or size < 0 or size > _MAX_NOTICE_UPLOAD_BYTES):
+                        raise ValueError
+                chunk = memoryview(chunk)[pos + 1:]
+            view = memoryview(chunk)
+            while view or (not remaining and len(parts) < len(manifest)):
+                if not remaining:
+                    if len(parts) == len(manifest):
+                        raise ValueError
+                    entry = manifest[len(parts)]
+                    remaining = entry["size"]
+                    stream = tempfile.SpooledTemporaryFile(max_size=256 * 1024, mode="w+b")
+                    parts.append((entry["name"], stream))
+                take = min(remaining, len(view))
+                if take:
+                    stream.write(view[:take])
+                    view = view[take:]
+                    remaining -= take
+                if not remaining:
+                    stream.seek(0)
+        if not manifest or remaining or len(parts) != len(manifest):
             raise ValueError
-        parts = []
-        start = header_end + 1
-        for source in files:
-            name, size = source["name"], source["size"]
-            if (not isinstance(name, str) or not 1 <= len(name) <= 255
-                    or re.search(r"[\\/:\x00-\x1f]", name) or Path(name).suffix.lower() not in DOCUMENT_SUFFIXES
-                    or type(size) is not int or size < 0 or start + size > len(body)):
-                raise ValueError
-            parts.append((name, memoryview(body)[start:start + size]))
-            start += size
-        if start != len(body):
-            raise ValueError
+        enabled = mode == "agent" and agent_runtime.AgentRuntime.get_mode()
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        close_parts()
         raise HTTPException(400, "材料清单或大小不符，请重新选择。") from exc
-    enabled = mode == "agent" and agent_runtime.AgentRuntime.get_mode()
-    return StreamingResponse(bundle_events(text, parts, mode, enabled), media_type="application/x-ndjson")
+    except BaseException:
+        close_parts()
+        raise
+
+    async def events():
+        try:
+            async for value in bundle_events(text, parts, mode, enabled,
+                                             received=started, digest=digest.hexdigest()):
+                yield value
+        finally:
+            close_parts()
+
+    return StreamingResponse(events(), media_type="application/x-ndjson", background=BackgroundTask(close_parts))
 
 
 @router.post("/notice/confirm", response_model=ChecklistConfirmResponse)
@@ -326,7 +372,7 @@ async def todo_from_voice(req: VoiceTodoRequest,
             req.text, clock.to_iso(clock.real_now())),
         route="todo/from-voice", capability="from_voice")
     if out.data is not None:
-        return VoiceTodoResponse(data=out.data, degraded=False)
+        return VoiceTodoResponse(data=out.data, degraded=out.degraded, degrade_reason=out.degrade_reason)
     return VoiceTodoResponse(
         data=parse_voice_by_rules(req.text),
         degraded=True, degrade_reason=out.degrade_reason)
@@ -362,7 +408,8 @@ async def task_qa(req: TaskQARequest, request: Request,
         route="task/qa", capability="task_qa")
     if out.data is not None:
         return {"type": "done", "content": out.data.answer,
-                "suggestions": out.data.suggestions, "degraded": False}
+                "suggestions": out.data.suggestions, "degraded": out.degraded,
+                "degrade_reason": out.degrade_reason}
     fallback = (f"模型暂不可用（{out.degrade_reason}）。"
                 f"当前任务还差：{todo.gap or '未填写'}，"
                 f"可先把「还差什么」补上，模型恢复后再细问。")
@@ -446,14 +493,13 @@ async def _chat_once(req, request, conn):
             source="rule", source_detail="纯打招呼/道谢：规则回复，零模型调用")
     else:
         topic = chat_memory.chat_sessions.topic(uid_, session_id, text)
-        last = next((row for row in reversed(history) if row["role"] == "user"), {})
-        previous = last.get("content", "")
-        scope = chat_memory.task_lookup(text, active=last.get("task_context", False))
-        facts = chat_memory.collect_facts(conn, uid_, scope=scope, text=text)
-        facts_block = chat_memory.context_for(text, facts, scope=scope)
+        turn = chat_memory.current_turn(text, history, topic)
+        scope = turn.scope
+        facts = chat_memory.collect_facts(conn, uid_, scope=scope, text=turn.query)
+        facts_block = chat_memory.context_for(turn.query, facts, scope=scope)
         out = await gateway.invoke(
             schema=prompt_free_chat.VisibleReply,
-            messages=prompt_free_chat.conversation(text, facts_block + style, chat_memory.model_history(history), topic),
+            messages=prompt_free_chat.conversation(text, facts_block + style, turn.history, turn.older),
             route="chat", capability="free_chat")
         if epoch != chat_preferences.context(conn, uid_, "chat")[0]:
             return ChatResponse(data=ChatReply(reply="偏好已更新，旧回复已丢弃。"),
@@ -466,10 +512,8 @@ async def _chat_once(req, request, conn):
                                if out.degraded else ""))
         else:
             response = ChatResponse(
-                data=chat_rules.fallback_reply(text, facts, previous, scope=scope,
-                                               followup=last.get("followup", ""),
-                                               history=topic + [t["content"] for t in history
-                                                                if t["role"] == "user" and "story" not in t]),
+                data=chat_rules.fallback_reply(turn.query, facts, turn.previous, scope=scope,
+                                               followup=turn.followup, history=turn.user_turns),
                 degraded=True, degrade_reason=out.degrade_reason or "模型返回空回复，已使用本地规则",
                 source="rule", source_detail="模型不可用：规则兜底，页面不空白")
         response.history_safe = not (facts_block or response.data.memory_hint)
@@ -536,44 +580,38 @@ def cleanup_expired_exports() -> int:
 @router.post("/export/docx", response_model=ExportDocxResponse)
 async def export_docx(req: ExportDocxRequest, request: Request,
                       conn=Depends(get_conn)) -> ExportDocxResponse:
-    """一键导出 docx。apps.deskpet.backend.docx_gen.markdown_to_docx 纯函数直调。
+    """按用户确认的字段直接导出 docx。
 
     P0-5 方案 A：不从 apps.agent.tools.documents 导入（那会经 apps/agent/tools/__init__.py
     把 apps.agent.tools.coding/run_shell 拖进进程），docx 生成抽成 deskpet 内纯函数。
     导出文件落用户数据目录（Step 0-2），不随源码/exe 分发。
     """
-    from apps.deskpet.backend.docx_gen import markdown_to_docx
+    from .docx_gen import write_checklist
+    from starlette.concurrency import run_in_threadpool
 
     uid_ = _uid(request)
     todos = storage.list_todos(conn, uid_)
-    selected = [t for t in todos if t.id in req.todo_ids]
+    wanted = set(req.todo_ids)
+    selected = [t for t in todos if t.id in wanted]
     if not selected:
         raise HTTPException(404, "没有匹配的待办可导出")
 
     cleanup_expired_exports()  # 顺手兜底：不堆积过期导出物
 
-    # 拼 markdown（固定模板填字段，确定性）
-    lines = [f"# {req.title}", ""]
-    for t in selected:
-        status = "✓" if t.status == TodoStatus.DONE else "□"
-        lines.append(f"- {status} **{t.title}**")
-        if t.deadline:
-            lines.append(f"  - 截止：{clock.format_local_deadline(t.deadline)}")
-        if t.time_hint:
-            lines.append(f"  - 时间备注：{t.time_hint}")
-        if t.gap:
-            lines.append(f"  - 还差：{t.gap}")
-        lines.append("")
-    md = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".md", delete=False, encoding="utf-8")
-    md.write("\n".join(lines))
-    md.close()
-
     fname = f"deskpet_export_{uuid.uuid4().hex[:8]}.docx"
     out = _exports_dir() / fname
-    markdown_to_docx(markdown_path=md.name, output_path=str(out),
-                     title=req.title)
-    Path(md.name).unlink(missing_ok=True)  # 临时 md 用完即删
+
+    def publish():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out.parent) as folder:
+            part = Path(folder) / "checklist.part"
+            with part.open("xb") as stream:
+                write_checklist(stream, req.title, selected)
+            if out.exists():
+                raise FileExistsError("导出文件名冲突")
+            part.rename(out)
+
+    await run_in_threadpool(publish)
 
     return ExportDocxResponse(
         download_url=f"/exports/{fname}",
@@ -643,12 +681,15 @@ async def set_model_switch(req: ModelSwitchRequest) -> dict:
 async def list_capabilities() -> dict:
     """能力注册表 + 当前开关 + 成本配额（三态开关与配额查询走注册表）。"""
     caps = settings.get_cost_caps()
+    try:
+        usage = {"today_cost_yuan": cost.today_cost_yuan(), "today_calls": cost.today_calls()}
+    except cost.LedgerError as exc:
+        usage = {"today_cost_yuan": None, "today_calls": None, "error": str(exc)}
     return {
         "switch": settings.get_switch(),
         "capabilities": capabilities.describe(),
         "quota": {
-            "today_cost_yuan": cost.today_cost_yuan(),
-            "today_calls": cost.today_calls(),
+            **usage,
             "per_call_cap_yuan": caps.get("per_call_yuan"),
             "daily_cap_yuan": caps.get("daily_yuan"),
         },
@@ -779,5 +820,5 @@ async def agent_status() -> dict:
 async def agent_reset(req: agent_runtime.AgentResetRequest,
                       request: Request) -> dict:
     """清该 uid+session 的 Agent 会话（未决审批按默认拒绝清账）。"""
-    delivery.forget(_uid(request), "agent")
+    delivery.forget(_uid(request), "agent", req.session_id)
     return await agent_runtime.get_runtime().reset_session(req.session_id, _uid(request))

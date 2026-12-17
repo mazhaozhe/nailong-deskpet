@@ -144,6 +144,14 @@ def event_deadline(task, links, layers, calendar):
         for line in re.split(r"[。；;\n]", layer.block.text):
             if event.event not in line:
                 continue
+            # A separate, explicitly attributed appointment is not a second
+            # time for this actor. Unattributed corrections remain ambiguous.
+            skeleton = dates._HUMAN_CLOCK.sub("", dates._WHEN.sub("", dates._expand_periods(line)))
+            owner = re.fullmatch(r"(我|你|他|她|[\u4e00-\u9fff]{1,4}(?:老师|同学|主任))"
+                                 + r"(?:将|会|定于|在|于)?" + re.escape(event.event),
+                                 re.sub(r"[\s，,]", "", skeleton))
+            if owner and owner[1] != event.actor:
+                continue
             if re.search(r"取消|改为|改到|改期|作废|延期|推迟|提前到", line):
                 return None
             if dates._HUMAN_CLOCK.search(line):

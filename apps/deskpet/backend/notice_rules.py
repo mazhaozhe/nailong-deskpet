@@ -403,6 +403,47 @@ def _schedule(action, timing_text, published, deadline, hint):
     return deadline, hint
 
 
+_EVENT_ORDER = re.compile(
+    r"(?:赶?在|等到)(?P<actor>我|你|他|她|[\u4e00-\u9fff]{1,4}(?:老师|同学|主任))"
+    r"(?:的)?(?P<event>[\u4e00-\u9fff]{2,12}?)(?:之|以)?前(?=[，,把将请]|[\u4e00-\u9fff])")
+
+
+def _local_event_order(text, evidence, published):
+    """Only an explicit order on a uniquely attributed event supports a hard cutoff."""
+    order = _EVENT_ORDER.search(evidence)
+    if not order or re.search(r"如果|假设|例如|比如|举例|转述|旧截图|转发自", text):
+        return None, None
+    actor, event = order["actor"], order["event"]
+    link = order[0]
+    candidates = []
+    for line in re.split(r"[。；;\r\n]", text):
+        if event not in line:
+            continue
+        if re.search(r"取消|改为|改到|改期|作废|延期|推迟|提前到", line):
+            return None, link
+        if link in line or re.search(r"待定|还没定|未定|大概|约|左右|前后|[?？]|UTC|GMT", line):
+            continue
+        dates = list(_WHEN.finditer(_expand_periods(line)))
+        value = clock_from_quote(_expand_periods(line))
+        if len(dates) != 1 or not value:
+            continue
+        # Strip only the evidenced day and clock. The remaining clause
+        # must have the same subject and predicate, not just the same event word.
+        skeleton = _HUMAN_CLOCK.sub("", _WHEN.sub("", _expand_periods(line)))
+        skeleton = re.sub(r"[\s，,]", "", skeleton)
+        if not re.fullmatch(re.escape(actor) + r"(?:将|会|定于|在|于)?" + re.escape(event), skeleton):
+            continue
+        if not published and not dates[0]["year"]:
+            return None, link
+        try:
+            day = _matched_date(dates[0].groupdict(), published, published or clock.real_now().date())
+        except (ValueError, OverflowError):
+            return None, link
+        if day:
+            candidates.append((datetime.combine(day, value, tzinfo=clock.real_now().tzinfo), line.strip()))
+    return candidates[0] if len(candidates) == 1 else (None, link)
+
+
 def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
                           reference_date: date | None = None, records: Records | None = None) -> NoticeParseResult:
     """Keep requests and their constraints, excluding surrounding conversation."""
@@ -432,6 +473,13 @@ def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
             if conditional and deadline and not response:
                 deadline, hint = None, f"{clock.format_local_deadline(deadline)} 之前"
             deadline, hint = _schedule(action, timing_text, published, deadline, hint)
+        time_evidence = None
+        if extract_deadline and not conditional and _EVENT_ORDER.search(action.evidence):
+            event_due, proof = _local_event_order(notice_text, action.evidence, published)
+            if not deadline and event_due:
+                deadline, hint, time_evidence = event_due, None, proof
+            elif not deadline and not hint and proof:
+                hint = proof
         if deadline and action.shift is not None:
             deadline, hint = apply_shift(deadline, action.shift)
         title = action.title
@@ -444,7 +492,8 @@ def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
             continue
         seen.add(key)
         items.append(ChecklistItem(
-            text=title, category=_classify_line(title), deadline_hint=deadline, time_hint=hint, action_evidence=action.evidence[:240],
+            text=title, category=_classify_line(title), deadline_hint=deadline, time_hint=hint,
+            time_evidence=time_evidence[:240] if time_evidence else None, action_evidence=action.evidence[:240],
             needs_review=bool(action.needs_review or conditional or action.evidence.startswith("只有") or unset or hint == "截止时间待确认" or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12|十二)\s*(?:[:：]|点|时)", hint)))))
 
     return _notice_result(items)

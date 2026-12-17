@@ -50,6 +50,7 @@ class GrowthActionClaimResponse(BaseModel):
 # 待办 CRUD
 # ===========================================================================
 class TodoCreate(BaseModel):
+    request_id: UUID | None = None
     title: str = Field(..., min_length=1, max_length=200)
     deadline: Optional[datetime] = None
     gap: str = ""

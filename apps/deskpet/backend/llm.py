@@ -207,6 +207,12 @@ def _recover_structure(raw: Any, schema: Type[BaseModel]) -> Any:
     text = str(content).strip()
     if not text:
         return None
+    visible = getattr(schema, "from_visible_text", None)
+    metadata = getattr(msg, "response_metadata", None) or {}
+    if (visible and not invalid and not getattr(msg, "tool_calls", None)
+            and metadata.get("finish_reason") == "stop" and isinstance(content, str)
+            and not text.startswith(("{", "[", "```"))):
+        return visible(text)
     if text.startswith("```"):      # 去掉 ```json 围栏
         parts = text.split("```")
         if len(parts) != 3 or parts[2].strip():
@@ -326,58 +332,63 @@ class LlmGateway:
         caps = settings.get_cost_caps()
         daily = caps.get("daily_yuan")
         per_call = caps.get("per_call_yuan")
-        if daily is not None and cost.today_cost_yuan() >= daily:
-            return Outcome(None, True,
-                           f"今日成本 {cost.today_cost_yuan():.4f} 元已达"
-                           f"每日上限 {daily} 元，自动降级规则版")
+        if reason := cost.blocked_reason(daily):
+            return Outcome(None, True, reason)
 
         want = MANUAL_ID if prefer_manual else PRIMARY_ID
-        private_request = capability == "free_chat" or getattr(schema, "private_request", False)
+        private_request = capability in {"free_chat", "task_qa", "from_voice"} or getattr(schema, "private_request", False)
         last_reason = ""
         bypass_cache = False
         length_failure = False
-        for _attempt in range(1 if single_attempt else MAX_ATTEMPTS):
-            if _attempt and daily is not None and cost.today_cost_yuan() >= daily:
-                return Outcome(None, True, "今日成本已达每日上限，停止重试")
+        for _attempt in range(1 if single_attempt or capability == "free_chat" else MAX_ATTEMPTS):
             try:
                 model = self._ensure_model(want)
             except Exception as exc:   # 模型层启用失败 → 如实归类，不走 500
                 _, human = classify_error(exc)
                 last_reason = f"模型层启用失败（{human}）"
                 break
-            model_counter.bump(route)
-            if session_id is not None:
-                self._session_calls[session_id] = \
-                    self._session_calls.get(session_id, 0) + 1
-            try:
-                if private_request and hasattr(model, "model_copy"):
-                    # User text and revisions are never stored in the shared prompt cache.
-                    model = model.model_copy(update={"cache": False, "max_retries": 0})
-                if disable_thinking and hasattr(model, "model_copy"):
-                    overrides: dict[str, Any] = {
-                        "extra_body": {**(getattr(model, "extra_body", None) or {}), "thinking": {"type": "disabled"}},
-                    }
-                    model = model.model_copy(update=overrides)
-                if bypass_cache and not private_request and hasattr(model, "model_copy"):
-                    model = model.model_copy(update={"cache": _refresh_cache(model)})
-                request = _structured_call(model, schema, messages)
-                raw = await request.ainvoke(messages)
-            except Exception as exc:   # 通信类错误：不重试同档，直接走降级链
-                _, human = classify_error(exc)
-                last_reason = f"模型输出达到上限，重试失败：{human}" if length_failure else human
-                break
+            async with cost.transmission():
+                # Recheck after queued calls have settled, including usage from Agent.
+                ok, reason = self._probe()
+                if not ok:
+                    return Outcome(None, True, reason)
+                if reason := cost.blocked_reason(settings.get_cost_caps().get("daily_yuan")):
+                    return Outcome(None, True, reason)
+                model_counter.bump(route)
+                if session_id is not None:
+                    self._session_calls[session_id] = \
+                        self._session_calls.get(session_id, 0) + 1
+                try:
+                    if hasattr(model, "model_copy"):
+                        model = model.model_copy(update={"max_retries": 0})
+                    if private_request and hasattr(model, "model_copy"):
+                        # User text and revisions are never stored in the shared prompt cache.
+                        model = model.model_copy(update={"cache": False})
+                    if disable_thinking and hasattr(model, "model_copy"):
+                        overrides: dict[str, Any] = {
+                            "extra_body": {**(getattr(model, "extra_body", None) or {}), "thinking": {"type": "disabled"}},
+                        }
+                        model = model.model_copy(update=overrides)
+                    if bypass_cache and not private_request and hasattr(model, "model_copy"):
+                        model = model.model_copy(update={"cache": _refresh_cache(model)})
+                    request = _structured_call(model, schema, messages)
+                    raw = await request.ainvoke(messages)
+                except Exception as exc:   # 通信类错误：不重试同档，直接走降级链
+                    _, human = classify_error(exc)
+                    last_reason = f"模型输出达到上限，重试失败：{human}" if length_failure else human
+                    break
 
-            # 校验失败的调用同样烧了 token：先如实记账再谈重试
-            message = raw.get("raw") if isinstance(raw, dict) else None
-            usage = getattr(message, "usage_metadata", None)
-            metadata = getattr(message, "response_metadata", None) or {}
-            call_cost = None
-            if not metadata.get("deskpet_cache_hit"):
-                response_id = metadata.get("response_id") or metadata.get("id") or getattr(message, "id", None)
-                call_cost, _note = cost.record_usage(
-                    route, want, usage, self._pricing.get(want),
-                    event_id=str(response_id) if response_id else None,
-                    phase=f"{schema.__name__}/{_attempt + 1}")
+                # 校验失败的调用同样烧了 token：先如实记账再谈重试
+                message = raw.get("raw") if isinstance(raw, dict) else None
+                usage = getattr(message, "usage_metadata", None)
+                metadata = getattr(message, "response_metadata", None) or {}
+                call_cost = None
+                if not metadata.get("deskpet_cache_hit"):
+                    response_id = metadata.get("response_id") or metadata.get("id") or getattr(message, "id", None)
+                    call_cost, _note = cost.record_usage(
+                        route, want, usage, self._pricing.get(want),
+                        event_id=str(response_id) if response_id else None,
+                        phase=f"{schema.__name__}/{_attempt + 1}")
             if (call_cost is not None and per_call is not None
                     and call_cost > per_call):
                 return Outcome(None, True,
@@ -500,12 +511,17 @@ class LlmGateway:
             return {"status": "not_configured", "ok": False,
                     "detail": "未配置 Key：先点「配置 / 修改」填入自己的 Key 再检查"}
         try:
-            model = self._ensure_model(PRIMARY_ID)
-            model_counter.bump("key/check")
-            msg = await model.ainvoke("ping")
-            usage = getattr(msg, "usage_metadata", None)
-            cost.record_usage("key/check", PRIMARY_ID, usage,
-                              self._pricing.get(PRIMARY_ID))
+            async with cost.transmission():
+                reason = cost.blocked_reason(settings.get_cost_caps().get("daily_yuan"))
+                if reason or settings.get_switch() == settings.SWITCH_OFF:
+                    return {"status": "blocked", "ok": False, "detail": reason or "模型已关闭"}
+                model = self._ensure_model(PRIMARY_ID)
+                if hasattr(model, "model_copy"):
+                    model = model.model_copy(update={"max_retries": 0, "cache": False})
+                model_counter.bump("key/check")
+                msg = await model.ainvoke("ping")
+                usage = getattr(msg, "usage_metadata", None)
+                cost.record_usage("key/check", PRIMARY_ID, usage, self._pricing.get(PRIMARY_ID))
             return {"status": "ok", "ok": True, "detail": "连通正常"}
         except Exception as exc:
             kind, human = classify_error(exc)

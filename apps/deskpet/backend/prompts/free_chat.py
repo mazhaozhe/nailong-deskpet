@@ -16,6 +16,15 @@ class VisibleReply(BaseModel):
     reply: str = Field(min_length=1)
     mood: str = "calm"
 
+    @classmethod
+    def from_visible_text(cls, value: str):
+        """Only the dedicated chat schema accepts a final natural-language answer."""
+        if not value or len(value) > 2000 or value.startswith(("{", "[", "<", "```")):
+            return None
+        if any(mark in value.lower() for mark in ("<think", "</think", "<tool", '"thought"', '"reply"')):
+            return None
+        return cls(reply=value)
+
     @field_validator("mood", mode="before")
     @classmethod
     def safe_mood(cls, value):

@@ -8,6 +8,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
+from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
 
@@ -17,6 +18,11 @@ _lock = Lock()
 _answers = OrderedDict()
 _TTL = 120
 _generation = {"chat": 0, "agent": 0}
+_pending = WeakValueDictionary()
+
+
+class _Flight:
+    revoked = False
 
 
 @dataclass(frozen=True)
@@ -65,21 +71,25 @@ def init(conn):
         PRIMARY KEY(uid,event))""")
 
 
-def forget(uid, mode):
+def forget(uid, mode, session_id=None):
     with _lock:
+        for key, flight in list(_pending.items()):
+            if key[:2] == (uid, mode) and (session_id is None or key[4] == session_id):
+                flight.revoked = True
         for key in list(_answers):
-            if key[:2] == (uid, mode):
+            if key[:2] == (uid, mode) and (session_id is None or key[4] == session_id):
                 _answers.pop(key)
 
 
 def _key(conn, uid, mode, req):
     # Use exact bytes, including case and internal whitespace, with the database-local key.
     value = json.dumps([mode, req.session_id or "", req.message], ensure_ascii=False).encode().hex()
-    return (uid, mode, str(req.request_id), storage.chat_message_digest(conn, uid, value))
+    return (uid, mode, str(req.request_id), storage.chat_message_digest(conn, uid, value),
+            req.session_id or "")
 
 
 def _claim(conn, key):
-    uid, mode, event, digest = key
+    uid, mode, event, digest, _session = key
     storage.get_or_create_user(conn, uid)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -129,7 +139,15 @@ async def deliver(conn, uid, mode, req, execute):
         raise HTTPException(503, "无法核对本机请求记录，未发送。") from exc
 
     with cost.operation(f"{uid}/{mode}/{key[2]}"):
-        result = await execute()
+        flight = _Flight()
+        with _lock:
+            _pending[key] = flight
+        try:
+            result = await execute()
+        except BaseException:
+            with _lock:
+                _pending.pop(key, None)
+            raise
     local = result.get("local_only") if isinstance(result, dict) else result.local_only
     if local:
         forget(uid, mode)
@@ -138,8 +156,10 @@ async def deliver(conn, uid, mode, req, execute):
             now = time.monotonic()
             while _answers and (len(_answers) >= 128 or next(iter(_answers.values()))[0] <= now):
                 _answers.popitem(last=False)
-            if generation == _generation[mode]:
+            if not flight.revoked and generation == _generation[mode]:
                 _answers[key] = now + _TTL, epoch, switch, _stored(result)
+    with _lock:
+        _pending.pop(key, None)
     with conn:
         conn.execute("UPDATE chat_delivery SET state='done' WHERE uid=? AND event=?", (uid,key[2]))
     return result

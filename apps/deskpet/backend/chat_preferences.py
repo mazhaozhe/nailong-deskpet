@@ -128,7 +128,14 @@ def _command(text):
     local = bool(scoped or prefix or suffix)
     text = text[prefix.end() if prefix else 0:suffix.start() if suffix else None]
     if local:
-        text = re.sub(r"^(?:请)?(?:帮我)?(?:查一下|查查|查看|看看|告诉我|说说)(?:记录里)?[,\s]*", "", text)
+        # Parse the operation before stripping politeness. A local qualifier
+        # protects the turn but is never, by itself, a read permission.
+        lookup = re.match(r"^(?:请)?(?:帮我)?(?:查一下|查查|查看|看看|告诉我|说说)(?:记录里)?[,\s]*", text)
+        if lookup:
+            target = text[lookup.end():]
+            if _READ_PREFERENCES.fullmatch(target):
+                return "query", "", "", False
+            text = target
         text = re.sub(r"^(?:请)?(?:你)?(?:还)?记得(?:之前|上次)?(?:我让你)?怎么称呼我(?:吗)?$", "我叫什么", text)
         text = re.sub(r"^(?:你)?(?:还)?记得(?:我(?:的)?)?(?:昵称|称呼)(?:是什么|叫什么)?(?:吗)?$", "我叫什么", text)
         if re.fullmatch(r"(?:我(?:的)?)?(?:昵称|称呼)(?:是什么|叫什么|是啥|叫什么名字)(?:来着|呢)?", text):

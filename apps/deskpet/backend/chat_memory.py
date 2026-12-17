@@ -30,7 +30,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from apps.deskpet.backend import clock, storage
-from apps.deskpet.backend.chat_context import QUOTED, duty_clauses, reported_speech
+from apps.deskpet.backend.chat_context import (
+    QUOTED, direct_request, duty_clauses, order_context, order_statement, reported_speech,
+)
 from apps.deskpet.backend.models import PersonaStage
 
 # ---- 短期记忆上限（与 schemas._MAX_TURNS / _MAX_HISTORY_ITEMS 对齐） ----
@@ -137,7 +139,18 @@ def _ordinal_request(text: str, active: bool):
     compact = re.sub(r"^(?:先)?(?:结束|退出|停下|暂停|不玩)(?:故事|接龙|游戏)*(?:了|吧)?[，,。；;]", "", compact)
     if not active and not _LIST_OWNER.search(compact):
         return None
-    stripped = _LIST_OWNER.sub("", compact)
+    owners = list(_LIST_OWNER.finditer(compact))
+    if len(owners) > 1:
+        return None
+    stripped = compact
+    if owners:
+        owner, = owners
+        before = compact[:owner.start()]
+        # In a request the same pronoun can complete the address ("告诉我")
+        # or identify the owner of the list. Only accept a complete request.
+        if owner[0].startswith("我") and _ASK.fullmatch(before + "我"):
+            before += "我"
+        stripped = before + compact[owner.end():]
     orders = list(_TASK_ORDER.finditer(stripped))
     if len(orders) != 1:
         return None
@@ -158,9 +171,9 @@ def task_index(text: str) -> int:
 
 def task_lookup(text: str, previous: str = "", *, active: bool = False) -> str:
     """What, if anything, to retrieve from the current user's live list."""
-    if reported_speech(text):
+    if _OPT_OUT.search(QUOTED.sub("", text)):
         return ""
-    text = QUOTED.sub("。", text).strip()
+    text = direct_request(text)
     if _OPT_OUT.search(text) or _OTHER_SCOPE.search(text):
         return ""
     # Compatibility callers may supply a direct question. A bare ordinal never opens a chain.
@@ -183,7 +196,42 @@ def _task_query(text: str, active: bool) -> str:
 
 def model_history(history: list[dict]) -> list[dict]:
     """Visibility belongs to the exchange, not a fresh interpretation after trimming."""
-    return [row for row in history if not row.get("private")]
+    result = []
+    omit_reply = False
+    for row in history:
+        if row["role"] == "user":
+            omit_reply = bool(row.get("superseded") or row.get("private") or row.get("excerpt"))
+            if row.get("private") or row.get("superseded"):
+                continue
+        elif omit_reply or row.get("private"):
+            continue
+        result.append({"role": row["role"], "content": row.get("excerpt", row["content"])})
+    return result
+
+
+@dataclass(frozen=True)
+class ConversationTurn:
+    scope: str
+    query: str
+    previous: str
+    followup: str
+    history: list[dict]
+    older: list[str]
+
+    @property
+    def user_turns(self):
+        return self.older + [r["content"] for r in self.history if r["role"] == "user"]
+
+
+def current_turn(text: str, history: list[dict], older: list[str]) -> ConversationTurn:
+    """The live scope is decided before a query. Summaries never grant read access."""
+    last = next((row for row in reversed(history) if row["role"] == "user"), {})
+    scope = task_lookup(text, active=bool(last.get("task_context")))
+    query = direct_request(text) if scope else text
+    visible = model_history(history)
+    previous = "" if last.get("private") or last.get("superseded") else last.get("content", "")
+    prompt = last.get("followup", "") if previous and not scope else ""
+    return ConversationTurn(scope, query, previous, prompt, visible, older if not scope else [])
 
 
 def _mark_legacy_snapshots(rows: list[dict]) -> None:
@@ -326,7 +374,10 @@ class ChatSessionMemory:
             if _CORRECTION.search(text) or not re.search("记得|之前|刚才|前面|后来|刚刚|哪|什么|谁|多少|[？?]", text):
                 return []
             words = {text[i:i+2] for i in range(len(text)-1)} - _GENERIC_WORDS
-            older = self._topics.get(self._key(user_id, session_id), ())
+            older = self._topics.get(self._key(user_id, session_id), [])
+            sequence = order_context(older, text)
+            if sequence is not None:
+                return sequence
             trip = re.search(r"去哪|哪天去|目的地|行程", text)
             return [quote for quote in older if (trip and _TRIP.search(quote)) or
                     any(word in quote for word in words)][-3:]
@@ -381,9 +432,6 @@ class ChatSessionMemory:
                 if row["role"] != "user" or "story" in row or row.get("private"):
                     continue
                 utterance = row["content"]
-                if reported_speech(utterance) or _OTHER_SCOPE.search(utterance):
-                    row["superseded"] = True
-                    continue
                 if _RETRACT_LAST.search(utterance):
                     # A retrospective disclaimer belongs to its immediate predecessor.
                     row["superseded"] = True
@@ -391,9 +439,12 @@ class ChatSessionMemory:
                         if old["role"] == "user":
                             old["superseded"] = True
                             break
+                elif reported_speech(utterance) or _OTHER_SCOPE.search(utterance):
+                    row["superseded"] = True
+                    continue
                 elif owners := duty_clauses(utterance):
-                    # Keep raw recent turns for conversational context. Only future excerpts
-                    # lose the clauses whose assignment was replaced, including mixed turns.
+                    # Trim only superseded clauses, both when sending the next
+                    # question and when retaining older excerpts.
                     if key in self._topics:
                         self._topics[key] = [kept for t in self._topics[key]
                                              if (kept := _without_duties(t, owners))]
@@ -405,26 +456,20 @@ class ChatSessionMemory:
                                     old["excerpt"] = revised
                             else:
                                 old["superseded"] = True
-                elif _CORRECTION.search(utterance):
-                    travel = _TRIP.search(utterance)
-                    if travel:
-                        self._topics[key] = [t for t in self._topics.get(key, []) if not _TRIP.search(t)]
-                    else:
-                        self._topics.pop(key, None)
-                    for old in turns:
-                        if not travel or _TRIP.search(old["content"]):
-                            old["superseded"] = True
+                # A revision is a delta, not a retraction. In particular, a new
+                # destination can still depend on the day from the prior turn.
+                # Keep both source turns; the order and itinerary readers apply
+                # only grounded changes and can reject questions or wrong values.
             turns.extend(rows)
             trimmed = self._trim(turns)
             for row in turns[:len(turns)-len(trimmed)]:
                 quote = row.get("excerpt", row["content"])
                 if (row["role"] == "user" and not row.get("superseded") and not row.get("private")
                         and len(quote) <= 200 and not _NO_SUMMARY.search(quote)
-                        and (re.search(r"我|他|她|喜欢|负责|改为|改成", quote) or _TRIP.search(quote))):
-                    if replacement := re.search(r"[，,](改去[^，,。；]{1,18})[。！!]?$", quote):
-                        quote = replacement[1]
+                        and (re.search(r"我|他|她|喜欢|负责|改为|改成", quote) or _TRIP.search(quote)
+                             or order_statement(quote))):
                     older = self._topics.setdefault(key, [])
-                    if quote in older:
+                    if quote in older and not order_statement(quote):
                         older.remove(quote)
                     older.append(quote)
                     del older[:-24]

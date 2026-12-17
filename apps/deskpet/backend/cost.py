@@ -18,20 +18,48 @@ estimate_cost 真实签名（apps/agent/runtime/token_tracker.py:151）：
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import math
 import json
 import tempfile
 import os
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
 from apps.deskpet.backend import clock, paths
 
 _lock = threading.Lock()
+_sending = threading.Lock()
 _operation = ContextVar("deskpet_usage_operation", default=None)
+
+
+class LedgerError(RuntimeError):
+    """Never replace a damaged or unreadable log with a new day's empty log."""
+
+
+@asynccontextmanager
+async def transmission():
+    """Serialize the budget check, one provider call and settlement in this desktop process."""
+    while not _sending.acquire(blocking=False):
+        await asyncio.sleep(0.025)
+    try:
+        yield
+    finally:
+        _sending.release()
+
+
+def blocked_reason(daily):
+    try:
+        spent = today_cost_yuan()
+    except LedgerError as error:
+        return str(error)
+    if daily is not None and spent >= daily:
+        return f"今日成本 {spent:.4f} 元已达每日上限 {daily} 元"
+    return ""
 
 
 @contextmanager
@@ -62,25 +90,37 @@ def _log_path():
 
 
 def _load() -> dict:
-    """读成本账本；缺失/损坏当作空账本（账本坏了不阻断主流程）。"""
     try:
-        p = _log_path()
-        if not p.exists():
-            return {"entries": []}
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("entries"), list):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"entries": []}
+        data = json.loads(_log_path().read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise ValueError("entries")
+        for row in data["entries"]:
+            if not isinstance(row, dict) or not isinstance(row.get("date"), str):
+                raise ValueError("date")
+            amount = row["cost_yuan"]
+            if amount is not None and (type(amount) not in (int, float)
+                                       or not math.isfinite(amount) or amount < 0):
+                raise ValueError("cost")
+        return data
+    except FileNotFoundError:
+        return {"entries": []}
+    except (OSError, ValueError, KeyError, OverflowError) as exc:
+        raise LedgerError("无法核对本机费用记录，已暂停模型请求并保留原账。") from exc
 
 
 def _save(data: dict) -> None:
     _log_path().parent.mkdir(parents=True, exist_ok=True)
     path = _log_path()
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        json.dump(data, tmp, ensure_ascii=False, indent=2)
-    os.replace(tmp.name, path)
+    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 def record_usage(route: str, model_id: str, usage: Optional[dict],

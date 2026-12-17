@@ -47,7 +47,8 @@ let notificationTimer = null;
 let backendGeneration = 0;
 let restartChain = Promise.resolve();
 let runtimeLog = '';
-const notifiedTodos = new Set();
+let checkingDue = false;
+const reminderReceipts = new Map();
 
 // Windows 启动进程先退出时，日志管道可能已关闭。桌宠仍应正常运行或退出。
 process.stdout.on('error', (error) => {
@@ -355,11 +356,12 @@ function showMainWindow() {
   mainWindow.webContents.send('pet:command', 'open');
 }
 
-function notify(title, body) {
+function notify(title, body, onFailure) {
   try {
     if (!Notification.isSupported()) return false;
     const item = new Notification({ title, body: String(body || '').slice(0, 180), silent: publicDesktopSettings().muted });
     item.on('click', showMainWindow);
+    if (onFailure) item.once('failed', onFailure);
     item.show();
     return true;
   } catch { return false; }
@@ -440,20 +442,53 @@ function createWindow() {
 }
 
 async function checkDueNotifications() {
+  if (checkingDue || !currentUserId) return;
+  checkingDue = true;
   try {
+    const uid = currentUserId;
     const result = await apiRequest('GET', '/api/catchup');
+    if (uid !== currentUserId) return;
     const items = [...(result.data.overdue || []), ...(result.data.due_soon || [])];
+    const file = path.join(app.getPath('userData'), 'reminders.json');
+    const saved = readJson(file, {});
+    const previous = new Set(saved?.userId === uid && Array.isArray(saved.sent) ? saved.sent : []);
+    const active = new Set();
+    const persist = () => writeJson(file, { userId: uid, sent: [...reminderReceipts.keys()] });
     let hasNewReminder = false;
     for (const todo of items) {
-      if (notifiedTodos.has(todo.id)) continue;
-      notifiedTodos.add(todo.id);
+      const when = Date.parse(todo.deadline);
+      if (!todo.id || !Number.isFinite(when)) continue;
+      const key = JSON.stringify([uid, todo.id, when]);
+      active.add(key);
+      if (reminderReceipts.has(key)) continue;
+      if (previous.has(key)) {
+        reminderReceipts.set(key, true);
+        continue;
+      }
+      // Keep only opaque delivery identity. A failed system notification
+      // must not suppress a later attempt, or undo a newer schedule.
+      const delivery = {};
+      reminderReceipts.set(key, delivery);
+      const failed = () => {
+        if (reminderReceipts.get(key) !== delivery) return;
+        reminderReceipts.delete(key);
+        try { persist(); } catch { log('[reminder] 未能保存投递状态'); }
+      };
+      if (!notify('奶龙提醒：还差一步', `${todo.title}${todo.gap ? ` · 还差 ${todo.gap}` : ''}`, failed)) {
+        reminderReceipts.delete(key);
+        continue;
+      }
       hasNewReminder = true;
-      notify('奶龙提醒：还差一步', `${todo.title}${todo.gap ? ` · 还差 ${todo.gap}` : ''}`);
     }
+    for (const key of reminderReceipts.keys()) {
+      if (!active.has(key)) reminderReceipts.delete(key);
+    }
+    if (previous.size !== reminderReceipts.size || [...reminderReceipts.keys()].some(key => !previous.has(key))) persist();
     if (hasNewReminder && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('pet:command', { type: 'due-reminder' });
     }
-  } catch {}
+  } catch { log('[reminder] 未能同步提醒状态'); }
+  finally { checkingDue = false; }
 }
 
 // 每个弹窗一个 token，主进程按 token 派发结果，避免多窗口串台。

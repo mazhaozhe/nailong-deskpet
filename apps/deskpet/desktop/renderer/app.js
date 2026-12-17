@@ -155,6 +155,10 @@
       let data = {};
       try { data = await response.json(); } catch {}
       if (!response.ok) throw new Error(data.detail || `本地请求失败（${response.status}）`);
+      if (path === '/todos' && options.method === 'POST' &&
+          (typeof data?.data?.id !== 'string' || !data.data.id.trim())) {
+        throw Error('添加回执未收全，请沿用原编号重试。');
+      }
       if (path === '/notice/confirm' && (!Array.isArray(data?.created) ||
           (data.duplicates !== undefined && !Array.isArray(data.duplicates)))) {
         throw Error('确认回执未收全，请沿用原编号重试。');
@@ -377,7 +381,21 @@
         this.feedback('insert');
       });
       $('#exportDocx').addEventListener('click', () => this.exportDocx());
-      $('#addTodo').addEventListener('click', () => this.addTodo());
+      $('#addTodo').addEventListener('click', () => {
+        this.addTodo().catch(() => this.toast('添加结果未确认，可重试。'));
+      });
+      this.voiceVersion = 0;
+      this.manualTodoFields = new Set();
+      $('#voiceText').addEventListener('input', () => {
+        this.voiceVersion += 1;
+        $('#voiceHint').textContent = '';
+      });
+      for (const id of ['todoTitle', 'todoDeadline', 'todoGap']) {
+        $('#' + id).addEventListener('input', () => {
+          this.manualTodoFields.add(id);
+          this.todoRequest = null;
+        });
+      }
       $('#voiceParse').addEventListener('click', () => this.parseVoice());
       $('#voiceText').addEventListener('keydown', (event) => {
         if (!isSubmitEnter(event)) return;
@@ -1473,9 +1491,13 @@
           : await this.api.post('/notice/parse', { notice_text: text, mode, use_v4_pro: false });
         timing.resultReceived = globalThis.performance?.now?.();
         if (ticket !== this.noticeTicket || file !== this.noticeFile || text !== $('#noticeText').value.trim()) return;
-        const material = upload?.bundle ? new Blob([result.material_context || 'v3', '\n', upload]) : upload;
-        const bytes = file ? await material.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
-        const hash = await crypto.subtle.digest('SHA-256', bytes);
+        let digest = file && /^[0-9a-f]{64}$/.test(result?.notice_digest) ? result.notice_digest : null;
+        if (!digest) {
+          const material = upload?.bundle ? new Blob([result.material_context || 'v3', '\n', upload]) : upload;
+          const bytes = file ? await material.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
+          const hash = await crypto.subtle.digest('SHA-256', bytes);
+          digest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+        }
         if (ticket !== this.noticeTicket || file !== this.noticeFile || text !== $('#noticeText').value.trim()) return;
         if (!Array.isArray(result?.data?.items) || result.data.items.some(x => !x || typeof x.text !== 'string' || !x.text.trim()))
           throw Error('清单格式不完整');
@@ -1502,7 +1524,7 @@
           merged = reconciled || draft.map(row => ({ ...row }));
           this.pendingPreview = null;
         }
-        this.noticeDigest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+        this.noticeDigest = digest;
         this.draftInput = { file, text };
         this.draftBlocked = false;
         this.draftBase = draft;
@@ -1778,7 +1800,9 @@
 
     // ---- 阶段 9：一句话补待办（只解析、只回填，落库仍由用户点「添加」） ----
     async parseVoice() {
+      if (this.parsingVoice || this.addingTodo) return;
       const hint = $('#voiceHint');
+      const version = ++this.voiceVersion;
       const text = $('#voiceText').value.trim();
       hint.classList.remove('error', 'degraded');
       if (!text) {
@@ -1786,26 +1810,29 @@
         return;
       }
       const button = $('#voiceParse');
+      this.parsingVoice = true;
       button.disabled = true;
       hint.textContent = '正在解析这句话…';
       try {
         const result = await this.api.post('/todo/from-voice', { text });
+        if (version !== this.voiceVersion || $('#voiceText').value.trim() !== text) return;
         const data = (result && result.data) || {};
         const title = typeof data.title === 'string' ? data.title.trim() : '';
         const confidence = Number.isFinite(data.confidence)
           ? `置信度 ${Math.round(data.confidence * 100)}%`
           : '置信度未知';
         // 回填，不落库：用户改完点「添加」才走 addTodo()
-        if (title) {
+        if (!this.manualTodoFields.has('todoTitle')) {
           $('#todoTitle').value = title;
-          this.feedback('voice');
+          if (title) this.feedback('voice');
         }
-        if (data.deadline) $('#todoDeadline').value = toLocalInput(data.deadline);
+        if (!this.manualTodoFields.has('todoDeadline')) {
+          $('#todoDeadline').value = data.deadline ? toLocalInput(data.deadline) : '';
+        }
         if (result && result.degraded) {
-          // 降级也要说清楚：这是规则解析的结果，不是模型给的
           const reason = result.degrade_reason ? `：${result.degrade_reason}` : '';
           hint.classList.add('degraded');
-          hint.textContent = `规则解析（${confidence}）${reason} · 核对后再点「添加」，不会自动落库`;
+          hint.textContent = `降级解析（${confidence}）${reason} · 核对后再点「添加」`;
         } else if (!title) {
           hint.classList.add('degraded');
           hint.textContent = `没解析出标题（${confidence}），把要做的事写具体点再试`;
@@ -1813,23 +1840,47 @@
           hint.textContent = `已解析（${confidence}）· 核对后再点「添加」，不会自动落库`;
         }
       } catch (error) {
-        // 失败不清空用户已输入的内容
+        if (version !== this.voiceVersion) return;
         hint.classList.add('error');
         hint.textContent = `解析失败：${error.message}`;
       } finally {
+        this.parsingVoice = false;
         button.disabled = false;
       }
     }
 
     async addTodo() {
       const title = $('#todoTitle').value.trim();
-      if (!title) return;
-      await this.api.post('/todos', { title, deadline: $('#todoDeadline').value || null, gap: $('#todoGap').value, source: 'manual' });
-      this.feedback('note');
-      $('#todoTitle').value = '';
-      $('#todoDeadline').value = '';
-      $('#todoGap').value = '';
-      await Promise.all([this.loadTodos(), this.loadGrowth()]);
+      if (!title || this.addingTodo) return;
+      const payload = { title, deadline: $('#todoDeadline').value || null, gap: $('#todoGap').value, source: 'manual' };
+      const fingerprint = JSON.stringify(payload);
+      if (this.todoRequest?.fingerprint !== fingerprint) {
+        this.todoRequest = { fingerprint, id: crypto.randomUUID() };
+      }
+      const pending = this.todoRequest;
+      this.voiceVersion = (this.voiceVersion || 0) + 1;
+      this.addingTodo = true;
+      const button = $('#addTodo');
+      if (button) button.disabled = true;
+      let saved = false;
+      try {
+        await this.api.post('/todos', { ...payload, request_id: pending.id });
+        saved = true;
+        if (this.todoRequest === pending) {
+          this.todoRequest = null;
+          this.voiceVersion += 1;
+          this.manualTodoFields?.clear();
+          for (const id of ['todoTitle', 'todoDeadline', 'todoGap']) $('#' + id).value = '';
+        }
+        this.feedback('note');
+        await Promise.all([this.loadTodos(), this.loadGrowth()]);
+      } catch (error) {
+        if (!saved) throw error;
+        this.toast('待办已保存，列表刷新失败。');
+      } finally {
+        this.addingTodo = false;
+        if (button) button.disabled = false;
+      }
     }
 
     async exportDocx() {

@@ -40,7 +40,7 @@ _GUIDE = (
     "同一交付的材料和格式留在一项。时间单列。多处依据用 citations 给块 id、role、逐字 quote，"
     "引文跨页分段给出，表格对应同一数据行，改期引更正和原对象。"
     "time_role 区分 deadline、schedule、activity、trigger。只有明确须在某事件前完成时才用"
-    " event_link，给同一执行人 actor、事件 event、relation=before，同时分别引 action、relation、"
+    " event_link，actor 逐字引用事件发生者（不一定是任务执行者），event 只引事件本身，relation=before，同时分别引 action、relation、"
     "含该人和事件及日期时刻的 time，必要时引共同 object。仅他人日程不能当截止。"
     "日期级之前、时段、触发、待定原话放 time_hint，不造午夜。"
 )
@@ -254,6 +254,48 @@ def _content_numbers(line):
     return _numbers(notice_rules._HUMAN_CLOCK.sub(" ", text))
 
 
+_BUSINESS_VALUE = re.compile(
+    r"(?:编号|单号|批号|序号|代码|货号|型号)[:#]?[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*"
+    r"|[A-Za-z]+[-_]\d+(?:[-_]\d+)*|\d+(?:\.\d+)?(?:份|张|套|箱|件|个|元|册|人|本|包|台|组)"
+)
+_RENDERED_STAMP = re.compile(
+    r"(?<![A-Za-z0-9_/-])(?P<year>\d{4})[-年/](?P<month>\d{1,2})[-月/](?P<day>\d{1,2})日?"
+    r"(?P<clock>\s*\d{1,2}[:：]\d{2})?(?![A-Za-z0-9_:/-])"
+)
+
+
+def _display_action(task, due, hint, links):
+    """Remove only the printed occurrence of a verified timestamp, never its digit values."""
+    title = task.text.strip()
+    if not due and not hint:
+        return title
+    day = clock.shanghai_date(due).isoformat() if due else None
+    protected = [m.span() for m in _BUSINESS_VALUE.finditer(title)]
+    for part, _ in links:
+        if part.role in ("object", "recipient", "actor"):
+            protected.extend(m.span() for m in re.finditer(re.escape(part.quote), title))
+    edits = []
+    for match in _RENDERED_STAMP.finditer(title):
+        start, end = match.span()
+        if any(a < end and b > start for a, b in protected):
+            continue
+        literal = f"{match['year']}-{int(match['month']):02d}-{int(match['day']):02d}"
+        if literal != day and not (hint and hint.split(" ", 1)[0] == literal):
+            continue
+        if match["clock"]:
+            if not due or literal != day or notice_rules.clock_from_quote(match["clock"]) != due.time():
+                continue
+        elif re.match(r"\s*(?:\d|上午|下午|晚上|中午|凌晨|早上)", title[end:]):
+            continue
+        if start and end < len(title) and (title[start-1], title[end]) in {("（", "）"), ("(", ")")}:
+            start -= 1
+            end += 1
+        edits.append((start, end))
+    for start, end in reversed(edits):
+        title = title[:start] + title[end:]
+    return (title.strip(" ，,；;。") or task.text.strip()) if edits else title
+
+
 def _changed_digits(title, records):
     """A copied action with only its digits changed contradicts the source."""
     number = r"\d+(?:\.\d+)?"
@@ -366,24 +408,13 @@ def _project(tasks, batch, anchor, batch_no, *, trace=None, phase="first"):
             record("missing_entity")
             continue
         records = list(_action_records(spans, quote))
-        numbers = _numbers(task.text)
-        if numbers and _changed_digits(task.text, records or [quote]):
-            record("quantity_conflict")
-            continue
-        # A multi-clause literal is itself evidence. Otherwise an individual action
-        # record must support the proposed numbers without borrowing adjacent rows.
-        extra = numbers - _numbers(quote)
-        for part, hit in links:
-            if part.role in ("object", "condition") and not hit["ambiguous"]:
-                if any(part.quote in line for line in records) or any(
-                        ref.get("row") == hit.get("row") and hit.get("row")
-                        and ref["parent"] == hit["parent"] for f, ref in links if f.role == "action"):
-                    extra -= _content_numbers(part.quote)
-        if extra and not any(extra <= _content_numbers(line) for line in records):
-            record("unbound_quantity")
-            continue
         stamps = [p for p, _ in links if p.role == "time"]
-        if len(stamps) == 1 and not task.time_evidence:
+        # A structured temporal citation is a specific field. Legacy evidence can
+        # include the surrounding action, relation and punctuation as well.
+        if len(stamps) == 1 and (not task.time_evidence or
+                _compact(stamps[0].quote).strip("。;") in _compact(task.time_evidence)) and (
+                not task.time_evidence or task.event_link or
+                _RELATIVE.search(stamps[0].quote) and not task.deadline):
             task = task.model_copy(update={"time_evidence": stamps[0].quote})
         base = anchor
         if isinstance(anchor, dict):
@@ -400,10 +431,37 @@ def _project(tasks, batch, anchor, batch_no, *, trace=None, phase="first"):
                     hint = next((p.quote for p, _ in links if p.role == "relation" and len(p.quote) <= 80), None)
         elif due and task.time_evidence and not _bound_cutoff(records or [quote], spans, task, due):
             due, check = None, True
-        if missing or (stamps and not any(_compact(task.time_evidence) in _compact(p.quote) for p in stamps)):
+        if missing or (stamps and not any(
+                _compact(task.time_evidence).strip("。;") in _compact(p.quote) for p in stamps)):
             due, hint, check = None, None, True
         if check:
             record("time_unverified", "time", "review")
+        title = _display_action(task, due, hint, links)
+        numbers = _numbers(title)
+        if numbers and _changed_digits(title, records or [quote]):
+            record("quantity_conflict")
+            continue
+        # A number inside a business identifier cannot vouch for an unrelated
+        # quantity. Keep the unit attached even if dates and counts coincide.
+        support = [quote]
+        for part, hit in links:
+            if part.role in ("object", "condition") and not hit["ambiguous"]:
+                if any(part.quote in line for line in records) or any(
+                        ref.get("row") == hit.get("row") and hit.get("row")
+                        and ref["parent"] == hit["parent"] for f, ref in links if f.role == "action"):
+                    support.append(part.quote)
+        labels = set(_BUSINESS_VALUE.findall(_compact(title)))
+        remaining = _numbers(_BUSINESS_VALUE.sub(" ", _compact(title)))
+
+        def supports(line):
+            fields = [_compact(value) for value in (*support, line)]
+            available = {name for field in fields for name in _BUSINESS_VALUE.findall(field)}
+            digits = set().union(*(_content_numbers(_BUSINESS_VALUE.sub(" ", field)) for field in fields))
+            return labels <= available and remaining <= digits
+
+        if numbers and not any(supports(line) for line in records or [quote]):
+            record("unbound_quantity")
+            continue
         locations = [hit for _, hit in links]
         if not fragments:
             layer = layers[block.id] if block is index[block.id] else Layer(block)
@@ -426,7 +484,7 @@ def _project(tasks, batch, anchor, batch_no, *, trace=None, phase="first"):
             due, hint, check, relative_calendar = None, None, True, None
             record("mixed_rows", "time", "review")
         rows.append(ReviewedCandidate(
-            replace(block, text=task.text.strip(), category=task.category, evidence=quote),
+            replace(block, text=title, category=task.category, evidence=quote),
             sources, due, False, task.needs_review or check or any(b.ocr for b in sources),
             hint, f"m{batch_no}.{i}", task.time_evidence if (due or hint or relative_calendar) else None,
             relative_calendar, tuple(locations), task.time_role, ("time_unverified",) if check else ()))
@@ -467,14 +525,44 @@ def review_messages(batch, dates, now_iso, first, *, source_first=False):
     return messages
 
 
-def _carry(rows):
-    """Bound the extra context for distant changes. Never claim global coverage."""
+def _carry(rows, batch=()):
+    """Prioritize unique literal overlaps, without deciding which tasks changed.
+
+    Use a positional character index instead of a suffix of the candidate list.
+    The review must still cite one unambiguous shared subject to edit a prior item.
+    """
+    ranked = list(reversed(rows))
+    if batch and ranked:
+        from collections import defaultdict
+        index = defaultdict(set)
+        for i, row in enumerate(ranked):
+            text = _compact(row.candidate.evidence)
+            for width in (2, 3, 5):
+                for pos in range(len(text) - width + 1):
+                    index[text[pos:pos + width]].add(i)
+        scores = [0] * len(ranked)
+        seen = set()
+        for block in batch:
+            text = _compact(block.text)
+            for width in (2, 3, 5):
+                for pos in range(len(text) - width + 1):
+                    key = text[pos:pos + width]
+                    if key in seen or not key.isalnum():
+                        continue
+                    seen.add(key)
+                    matches = index.get(key)
+                    if matches and len(matches) == 1:
+                        scores[next(iter(matches))] += width * width
+        ranked = [ranked[i] for i in sorted(range(len(ranked)), key=lambda i: -scores[i])]
     carry, size = {}, 0
-    for row in reversed(rows):
+    for row in ranked:
         item = {"action": row.candidate.text, "quote": row.candidate.evidence[:240]}
-        size += len(json.dumps(item, ensure_ascii=False)) + len(row.model_id) + 5
-        if size > 1800 or len(carry) >= 24:
+        if len(carry) >= 24:
             break
+        length = len(json.dumps({row.model_id: item}, ensure_ascii=False))
+        if size + length > 1800:
+            continue
+        size += length
         carry[row.model_id] = item
     return carry
 
@@ -560,7 +648,7 @@ async def extract(evidence, *, now_iso, route, agent=False, manual=False):
         selected = _project(data.items, batch, anchor, number, trace=trace)
         damaged = len(data.items) - len(selected)
         if agent and full and not first.degraded:
-            carry = _carry(rows)
+            carry = _carry(rows, batch)
             answer = await _revise(batch, dates, now_iso, data, route, manual, carry)
             revised = answer.data
             if (not answer.degraded and isinstance(revised, Revision) and _complete(revised, batch)

@@ -199,6 +199,27 @@ _NAMED_CUTOFF = re.compile(
     r"^(?:(?:更正|更新|修正)[：:]\s*)?(?:仅|只将)?(?P<subject>[\w· -]{2,36}?)的?截止(?:时间|日期)?"
     r"(?:调整至|改为|改到|更正为|延至|提前至)\s*(?P<stamp>[^，,；。]{2,42})$")
 
+_DELIVERY = re.compile(
+    r"^(?:(?:把|将)?(?P<object>[^，,。；;]{1,48}?)(?:递交|提交|交|送)(?:到|至|给)(?P<to>[^，,。；;]{1,32})"
+    r"|(?:向|给)(?P<target>[^，,。；;]{1,32}?)(?:提交|递交|送交)(?P<item>[^，,。；;]{1,48}))$")
+_DISPOSITION = re.compile(
+    r"^(?:(?:更正|修正|更新|补充)[：:]\s*)?(?P<state>取消|撤销|恢复)(?:原定|本次)?"
+    r"(?P<body>[^，,。；;]{2,90}?)(?:[，,](?:不再需要|无需再交|照常办理))?$")
+
+
+def _identity(text):
+    """Normalize presentation only. Actor, place, qualifiers and object stay in the key."""
+    text = re.sub(r"^(?:(?:请|麻烦|务必|记得)\s*)+", "", text.strip().rstrip("。；;"))
+    if match := _DELIVERY.fullmatch(text):
+        obj = match["object"] or match["item"]
+        return ("delivery", obj.strip(), (match["to"] or match["target"]).strip())
+    return ("literal", text)
+
+
+def _needs_changes(text):
+    return any(_DISPOSITION.fullmatch(line.strip()) or _NAMED_CUTOFF.fullmatch(line.strip())
+               or _SUPPLEMENT_GATE.fullmatch(line.strip()) for line in _sentences(text))
+
 
 def _bundle_changes(items, blocks, records, published, warnings):
     """Match explicit changes to exact identities after collecting all original rows."""
@@ -206,12 +227,27 @@ def _bundle_changes(items, blocks, records, published, warnings):
     cancelled = defaultdict(set)
     revisions = defaultdict(list)
     gates = defaultdict(list)
+    targets = defaultdict(set)
+    changes_by_item = defaultdict(list)
     for i, row in enumerate(items):
-        title = row.candidate.text
+        title = _identity(row.candidate.text)
+        targets[title].add(i)
+        title = title[1] if title[0] == "literal" else row.candidate.text
         by_subject[title].add(i)
         by_subject[re.sub(r"^(?:提交|上交|上传|交回|领取|归还)", "", title)].add(i)
     for block in blocks:
         for line in _sentences(block.text):
+            if action := _DISPOSITION.fullmatch(line.strip()):
+                matches = targets.get(_identity(action["body"]), ())
+                if len(matches) == 1:
+                    changes_by_item[next(iter(matches))].append((block, action["state"]))
+                    continue
+                if matches:
+                    if warnings is not None:
+                        warnings.append("变更涉及多个同名事项，请核对原文。")
+                    for i in matches:
+                        changes_by_item[i].append((block, None))
+                    continue
             if gate := _SUPPLEMENT_GATE.fullmatch(line.strip()):
                 matches = by_subject.get(gate["verb"] + gate["subject"].strip(), ())
                 if len(matches) != 1:
@@ -236,7 +272,19 @@ def _bundle_changes(items, blocks, records, published, warnings):
     for i, row in enumerate(items):
         key = cancellation_identity(row.candidate.text)
         slot = notice_model.material_slot(row.candidate.source)
-        if cancelled.get(key, set()) - {slot}:
+        if states := changes_by_item.get(i):
+            slots = {notice_model.material_slot(block.source) for block, _ in states}
+            status = {value for _, value in states}
+            if None in status or (len(slots) > 1 and len(status) > 1):
+                row = replace(row, deadline=None, needs_review=True, deadline_conflict=True)
+                if warnings is not None:
+                    warnings.append("事项状态有冲突，请核对原文。")
+                final.append(row)
+                continue
+            if states[-1][1] != "恢复":
+                continue
+            row = replace(row, sources=(*row.sources, *(b for b, _ in states)), needs_review=True)
+        elif cancelled.get(key, set()) - {slot}:
             continue
         if row.candidate.evidence in records.conflicts:
             row = replace(row, deadline=None, time_hint=None, needs_review=True, deadline_conflict=True)
@@ -280,22 +328,24 @@ def _bundle_changes(items, blocks, records, published, warnings):
 
 def _local_items(blocks: list[DocumentCandidate], timing_notes: dict[str, list[DocumentCandidate]], published, warnings=None):
     layout = _layout_candidates(blocks)
-    if layout is not None:
-        return merge_document_locally(layout)
     candidates = []
     # Only identical text in this document shares parsing. Rebuild the source,
     # OCR flag and neighbouring evidence for every occurrence.
     parsed_blocks = {}
     slots = [notice_model.material_slot(block.source) for block in blocks]
     bundle = all(slots) and len(set(slots)) > 1
-    fields = bundle or any(
-        ("截止" in block.text or "补充" in block.text or "更正" in block.text or "修正" in block.text)
-        and any(_NAMED_CUTOFF.fullmatch(line.strip()) or _SUPPLEMENT_GATE.fullmatch(line.strip())
-                for line in _sentences(block.text)) for block in blocks)
+    fields = bundle or any(_needs_changes(block.text) for block in blocks)
     records = collect_records([block.text for block in blocks], materials=slots if bundle else None)
+    if layout is not None:
+        merged = merge_document_locally(layout)
+        calendar = published if isinstance(published, dict) else {block.source: published for block in blocks}
+        return _bundle_changes(merged, blocks, records, calendar, warnings) if fields else merged
     pairs = adjacent_requests(blocks)
     for block in blocks:
-        cancelled = cancellation_keys(block.text)
+        # Preserve ordinary cancellations in the same material. Explicit state
+        # changes are resolved once, after the complete set of candidates is known.
+        cancelled = cancellation_keys("\n".join(
+            line for line in _sentences(block.text) if not _DISPOSITION.fullmatch(line.strip())))
         if cancelled:
             candidates = [candidate for candidate in candidates
                           if cancellation_identity(candidate.text) not in cancelled or
@@ -308,7 +358,8 @@ def _local_items(blocks: list[DocumentCandidate], timing_notes: dict[str, list[D
         if fields:
             # Field updates belong to the matching task, never to a second card.
             text = "".join(part for part in re.split(r"([。；;\n])", text)
-                           if not (_SUPPLEMENT_GATE.fullmatch(part.strip()) or _NAMED_CUTOFF.fullmatch(part.strip())))
+                           if not (_SUPPLEMENT_GATE.fullmatch(part.strip()) or _NAMED_CUTOFF.fullmatch(part.strip())
+                                   or _DISPOSITION.fullmatch(part.strip())))
         base = published[block.source] if isinstance(published, dict) else published
         parsed = parsed_blocks.get((text, base))
         if parsed is None:
@@ -380,7 +431,7 @@ def _complete_local_items(blocks, timing_notes, warnings):
             return _checklist([]), None, False
     published = _publication_calendar(blocks)
     if (len(blocks) == 1 and not timing_notes and not blocks[0].ocr
-            and "\n" in blocks[0].text):
+            and "\n" in blocks[0].text and not _needs_changes(blocks[0].text)):
         if direct := _single_source(blocks[0], published):
             return direct, None, False
     items = _local_items(blocks, timing_notes, published, warnings)
@@ -415,9 +466,7 @@ async def _finish_notice(blocks: list[DocumentCandidate], mode: DocumentMode, ag
     if used_model:
         # A valid empty list is also a complete semantic decision.
         checklist, lineage, conflict = _checklist(review.items), [row.model_id for row in review.items], False
-    elif paste and mode == "standard" and not any(
-            _NAMED_CUTOFF.fullmatch(line.strip()) or _SUPPLEMENT_GATE.fullmatch(line.strip())
-            for line in _sentences(blocks[0].text)):
+    elif paste and mode == "standard" and not _needs_changes(blocks[0].text):
         from .notice_actions import normalize_pasted_prose
         original = normalize_pasted_prose(blocks[0].text)
         return project(NoticeParseResponse(data=notice_rules.parse_notice_by_rules(original),
@@ -498,18 +547,22 @@ def _line(event_type: str, **data) -> str:
     return json.dumps({"type": event_type, **data}, ensure_ascii=False) + "\n"
 
 
-async def bundle_events(text, parts, mode, enabled):
-    received = clock.real_now()
+async def bundle_events(text, parts, mode, enabled, *, received=None, digest=None):
+    received = received or clock.real_now()
     blocks, notes, warnings = [], defaultdict(list), []
     _append_block(blocks, text, "补充文字")
     for i, (name, data) in enumerate(parts, 1):
         prefix = f"附件 {i} · {name} · "
         before = len(blocks)
         count = total = 0
-        with BytesIO(data) as stream:
+        # API uploads are seekable spools. Component callers may still supply bytes.
+        with (data if hasattr(data, "read") else BytesIO(data)) as stream:
             pages = _pages(stream, name)
             try:
-                if data:
+                stream.seek(0, 2)
+                size = stream.tell()
+                stream.seek(0)
+                if size:
                     async for total, page in iterate_in_threadpool(pages):
                         if page is None:
                             continue
@@ -545,7 +598,7 @@ async def bundle_events(text, parts, mode, enabled):
             item.deadline_hint = None
             meta.review_codes.extend(["verify", "incomplete_material"])
             meta.time_facts = [fact for fact in meta.time_facts if fact.role != "deadline"]
-    yield _line("result", material_context=f"v3.1/{clock.shanghai_date(received)}",
+    yield _line("result", material_context=f"v3.1/{clock.shanghai_date(received)}", notice_digest=digest,
                 **result.model_dump(mode="json"))
 
 
@@ -603,7 +656,9 @@ async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, 
 
         yield _line("progress", stage="review", processed=processed, total=total)
         result = await _finish_notice(blocks, mode, agent_enabled, warnings, timing_notes, received_at=received_at)
-        yield _line("result", **result.model_dump(mode="json"))
+        digest = (cache_key[-1].hex() if isinstance(cache_key, tuple) and cache_key
+                  and isinstance(cache_key[-1], bytes) and len(cache_key[-1]) == 32 else None)
+        yield _line("result", notice_digest=digest, **result.model_dump(mode="json"))
     except DocumentReadError as exc:
         yield _line("error", message=str(exc))
     except Exception:

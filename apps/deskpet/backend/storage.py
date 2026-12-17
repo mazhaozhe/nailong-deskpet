@@ -114,6 +114,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     from . import chat_preferences, chat_delivery_v3
     chat_delivery_v3.init(conn)
     chat_preferences.init(conn)
+    conn.execute("""CREATE TABLE IF NOT EXISTS todo_requests (
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, todo_id TEXT NOT NULL,
+        PRIMARY KEY (user_id, request_id))""")
     conn.execute("""CREATE TABLE IF NOT EXISTS notice_requests (
         user_id TEXT NOT NULL, confirmation_id TEXT NOT NULL, digest TEXT,
         fingerprint TEXT NOT NULL, PRIMARY KEY(user_id, confirmation_id))""")
@@ -186,10 +190,28 @@ def _installed_at(user_id: str, now: datetime) -> datetime | None:
 # ===========================================================================
 def create_todo(conn: sqlite3.Connection, user_id: str, *,
                 title: str, deadline: Optional[datetime], gap: str,
-                source: str) -> TodoItem:
+                source: str, request_id: str | None = None) -> TodoItem:
     get_or_create_user(conn, user_id)  # 确保用户存在（外键约束）
     with conn:
-        return _insert_todo(conn, user_id, title=title, deadline=deadline, gap=gap, source=source)
+        if request_id:
+            payload = json.dumps([title, deadline, gap, source], default=str, ensure_ascii=False)
+            fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute(
+                "SELECT fingerprint,todo_id FROM todo_requests WHERE user_id=? AND request_id=?",
+                (user_id, request_id)).fetchone()
+            if old:
+                if old["fingerprint"] != fingerprint:
+                    raise ConfirmationConflict("这次添加的内容已更改，请核对待办。")
+                saved = get_todo(conn, user_id, old["todo_id"])
+                if saved is None:
+                    raise ConfirmationConflict("原待办已删除，未再次添加。")
+                return saved
+        item = _insert_todo(conn, user_id, title=title, deadline=deadline, gap=gap, source=source)
+        if request_id:
+            conn.execute("INSERT INTO todo_requests (user_id,request_id,fingerprint,todo_id) VALUES (?,?,?,?)",
+                         (user_id, request_id, fingerprint, item.id))
+        return item
 
 
 def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,

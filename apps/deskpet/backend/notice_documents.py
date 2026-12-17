@@ -270,7 +270,25 @@ def _additional_text(text: str, lines: Iterable[str]) -> str:
     additional = [line.strip() for line in lines if any(c.isalnum() for c in line)]
     if not text:
         return "\n".join(additional)
-    selectable = Counter(_normalized_line(part).replace(" ", "") for part in _SENTENCE_END.split(text))
+    # Match whole selectable lines one-for-one first. OCR can place an
+    # independent unpunctuated image caption after a complete printed line.
+    printed = [_normalized_line(line) for line in text.splitlines() if line.strip()]
+    visible = Counter(printed)
+    remaining = []
+    for line in additional:
+        key = _normalized_line(line)
+        if visible[key] and len(key) >= 8 and not re.search(r"不|无须|不用|取消|作废", key):
+            visible[key] -= 1
+        else:
+            remaining.append(line)
+    additional = remaining
+    unmatched = []
+    for line in printed:
+        if visible[line]:
+            unmatched.append(line)
+            visible[line] -= 1
+    selectable = Counter(_normalized_line(part).replace(" ", "")
+                         for part in _SENTENCE_END.split("\n".join(unmatched)))
     # OCR can wrap a sentence over several lines. Compare the full sentence so
     # a shorter instruction cannot be mistaken for a longer one containing a negation.
     kept = []

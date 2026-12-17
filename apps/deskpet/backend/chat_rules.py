@@ -303,7 +303,7 @@ def _answer_slot(text: str, followup: str) -> ChatReply | None:
     if not correction and kind != followup:
         return None
     value = (correction[1] if correction else text).rstrip("。！!")
-    if not re.fullmatch(r"[\w· ]{2,24}", value) or re.search(
+    if not re.fullmatch(r"[\w· ]{1,24}", value) or re.search(
             r"^(?:不|没|换|别|先|算了|其他|你)|什么|怎么|为什么|[吗呢]$|话题|待办|提醒|批准|打开", value):
         return None
     template, mood = _ANSWERS[kind]
@@ -318,6 +318,10 @@ def fallback_reply(text: str, facts: MemoryFacts, previous: str = "", *, history
     if not scope:
         if choice := _choice_turn(text, previous, followup):
             return choice
+        if followup and not (_LISTEN.search(text) or _PAUSE.fullmatch(normalize(text))
+                             or _ADVICE.fullmatch(normalize(text)) or _RELIEVED.search(text)):
+            if answer := _answer_slot(text, followup):
+                return answer
         reply = _conversation(text, history or ([previous] if previous else []))
         if reply:
             return reply
@@ -354,8 +358,11 @@ def fallback_reply(text: str, facts: MemoryFacts, previous: str = "", *, history
         return ChatReply(reply=f"{memory_summary(facts)}。", memory_hint="清单")
     if feeling := feeling_reply(text, previous):
         return feeling
-    if answer := _answer_slot(original, followup):
-        return answer
-    if followup == "clarify":
-        return _question("clarify", "我还没弄清你指的是什么，先不猜了。")
+    if followup == "clarify" and previous:
+        if re.fullmatch(r"[\w· ]{1,20}[。！!]?", original) and not re.search(r"你|什么|怎么|吗|呢", original):
+            return ChatReply(reply=f"哦，你刚才说的是「{original.rstrip('。！!')}」。我听着，你接着说。")
+        return ChatReply(reply="前半句我没跟上。咱们先放一放吧。")
+    if re.fullmatch(r"[\w· ]{2,18}[。！!]?", original) and not re.search(
+            r"你|什么|怎么|吗|呢|答|执行|帮我|打开|待办|记住|保存|查|忘记", original):
+        return _question("topic", f"说到「{original.rstrip('。！!')}」，你最想聊哪一部分？")
     return _question("clarify", "这句我没太听明白，能换个说法吗？")

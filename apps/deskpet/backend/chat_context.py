@@ -17,8 +17,28 @@ def reported_speech(text: str) -> bool:
     return bool(_SPEAKER.match(text.strip()) or QUOTED.fullmatch(text.strip()))
 
 
+def direct_request(text: str) -> str:
+    """A quoted or attributed request cannot authorize reading personal state.
+
+    Only start a new scope after a completed sentence and an explicit first
+    person request. Unclosed quotes and role play keep their original scope.
+    """
+    outer = QUOTED.sub("引用", text).strip()
+    if re.search(r'[“”「」『』"]', outer):
+        return ""
+    parts = [p.strip() for p in re.split(r"[。！？!?；;\n]+", outer) if p.strip()]
+    if not parts:
+        return ""
+    tail = parts[-1]
+    if len(parts) > 1 and re.match(
+            r"^(?:我(?:自己|现在)?(?:要|想|来)?(?:问|查|看)|(?:请|帮我|给我|现在)*(?:查查|看看|列出|显示|读一下)(?:我|我的))", tail):
+        if not _HYPOTHETICAL.search(outer) and not re.search(r"(?:不要|别|禁止|不许|不能)(?:再)?(?:读|说|提|看|查|列)", outer):
+            return tail
+    return "" if reported_speech(text) else outer
+
+
 _HYPOTHETICAL = re.compile(r"假如|假设|假装|举(?:个|一个)?例|比如说|如果我叫|设想|练(?:习)?台词|扮演")
-_DISCLAIM = re.compile(r"(?:刚才|刚刚|上句|前面).{0,18}(?:演示|示范)(?:语气|用法|说法)|别把(?:那句|上句|刚才的话)当成我的(?:情况|喜好)|(?:刚才|刚刚|这|那).{0,8}(?:只是|是个?|当作).{0,4}(?:例子|假设|台词|虚构|演练)|别当(?:真|我的资料)")
+_DISCLAIM = re.compile(r"(?:刚才|刚刚|上句|前面).{0,18}(?:演示|示范)(?:语气|用法|说法)|别把(?:那句|上句|刚才的话)当成我的(?:情况|喜好)|(?:刚才|刚刚|这|那).{0,8}(?:只是|是个?|当作).{0,4}(?:举例|例子|假设|台词|虚构|演练)|别当(?:真|我的资料)")
 _NEGATIVE_REMINDER = re.compile(r"我不是说过不喜欢([^，,。？?]{1,20}?)了?吗[？?]?$")
 _QUESTION = re.compile(r"[？?]|(?:吗|呢)$|是不是|是否")
 _PERSON = r"(?:我|[小老阿][\u4e00-\u9fff]{1,2}|[\u4e00-\u9fff]{1,2}(?:老师|同学|同事))"
@@ -217,6 +237,32 @@ def _enumeration(text: str) -> tuple[str, tuple[str, ...]] | None:
     if len(entries) >= 2:
         return entries[0][2], tuple(entry[4] for entry in entries)
     return None
+
+
+def order_statement(text: str) -> bool:
+    """Store only quoted list statements or their explicit edits, never a lookup."""
+    return bool(_enumeration(text) or _ORDER_EDIT.search(text))
+
+
+def order_context(quotes: list[str], text: str) -> list[str] | None:
+    """An ordinal needs its whole source list and intervening edits, in order."""
+    query = _ORDER_FOLLOW.fullmatch(text) or _ORDER_QUERY.search(text)
+    if not query:
+        return None
+    for i in range(len(quotes) - 1, -1, -1):
+        source = _enumeration(quotes[i])
+        if not source:
+            continue
+        unit, items = source
+        if query[2] not in (unit, "项", "个"):
+            return []
+        chain = [quotes[i]]
+        for quote in quotes[i + 1:]:
+            if updated := _revised_order(quote, unit, items):
+                items = updated
+                chain.append(quote)
+        return chain if len(chain) <= 4 else []
+    return []
 
 
 @dataclass
