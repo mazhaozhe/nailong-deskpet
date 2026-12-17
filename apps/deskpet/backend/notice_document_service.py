@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from time import monotonic
+from threading import Lock
 from dataclasses import replace
 from textwrap import wrap
 from typing import BinaryIO, Iterator, Literal
@@ -19,11 +21,14 @@ from apps.deskpet.backend.notice_actions import cancellation_identity, cancellat
 from apps.deskpet.backend.notice_document_agent import (
     DocumentCandidate,
     ReviewedCandidate,
+    contiguous_text,
+    document_references,
     extract_document_tasks,
     merge_document_locally,
     reconcile_tasks,
 )
-from apps.deskpet.backend.notice_documents import DocumentPage, DocumentReadError, read_document
+from apps.deskpet.backend.notice_layout import read_layout
+from apps.deskpet.backend.notice_documents import DocumentPage, DocumentReadError, PixelCache, read_document
 from apps.deskpet.backend.schemas import NoticeParseResponse
 
 logger = logging.getLogger(__name__)
@@ -58,6 +63,149 @@ def _checklist(items: list[ReviewedCandidate]) -> NoticeParseResult:
     return NoticeParseResult(items=checklist, summary=summary)
 
 
+def _link_neighbors(blocks, candidates):
+    """Attach only adjacent, object-specific continuations. Preserve both citations."""
+    absorbed = set()
+    by_source = defaultdict(list)
+    for index, item in enumerate(candidates):
+        by_source[item.source].append(index)
+    for left, right in zip(blocks, blocks[1:]):
+        left_ids, right_ids = by_source[left.source], by_source[right.source]
+        if len(left_ids) == 1 and not right_ids and left_ids[0] not in absorbed and not (left.ocr or right.ocr):
+            # A bare date can cross one physical PDF page boundary only. Empty pages
+            # are not in blocks, so list adjacency alone is insufficient.
+            page = re.fullmatch(r"第 (\d+) 页", left.source)
+            item = candidates[left_ids[0]]
+            if (page and right.source == f"第 {int(page[1]) + 1} 页"
+                    and not item.deadline and not item.time_hint and not item.needs_review
+                    and item.evidence.rstrip("。.") == left.text.strip().rstrip("。.")
+                    and re.fullmatch(r"(?:deadline|due(?: on)?|截止(?:时间)?)\s*[:：]\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}[。.]?",
+                                     right.text.strip(), re.I)):
+                when = notice_rules.extract_item_deadline(right.text)
+                if when:
+                    item = replace(item, deadline=when)
+                    candidates[left_ids[0]] = item
+                    candidates.append(replace(item, id=right.id + ".cutoff", source=right.source))
+                    continue
+        prefix = re.fullmatch(r"(只适用[^，,。]+)[，,](.+前)[。]?", left.text)
+        if prefix and right.ocr and len(right_ids) == 1 and not left_ids:
+            index = right_ids[0]
+            item = candidates[index]
+            when = notice_rules.extract_item_deadline(prefix[2])
+            if when and not item.deadline and not item.time_hint:
+                item = replace(item, text=f"{prefix[1]}，{item.text}", deadline=when)
+                candidates[index] = item
+                candidates.append(replace(item, id=left.id + ".scope", source=left.source))
+        if len(left_ids) == 1 and len(right_ids) <= 1 and left_ids[0] not in absorbed:
+            index = left_ids[0]
+            item = candidates[index]
+            if item.deadline or item.time_hint:
+                continue
+            obj = re.sub(r"^请?(?:提交|上传|交回)", "", item.text).strip(" |")
+            joined = right.text.replace("\n", "")
+            if len(obj) < 2 or not joined.startswith(obj) or re.search(r"[。；].+", joined):
+                continue
+            detail = joined[len(obj):]
+            if not re.match(r"^(?:请于|截止)", detail) or re.search(r"取消|作废|不用|无需|不必", detail):
+                continue
+            when = notice_rules.extract_item_deadline(detail)
+            date_only = re.fullmatch(r"截止[:：]\s*(\d{4}-\d\d-\d\d)。?", detail)
+            if not when and not date_only:
+                continue
+            dest = re.search(r"前(交[^。；，]+)", detail)
+            title = item.text.strip(" |") + ("，" + dest[1] if dest else "")
+            item = replace(item, text=title, deadline=when, time_hint=date_only[1] if date_only else None)
+            candidates[index] = item
+            absorbed.update(right_ids)
+            candidates.append(replace(item, id=right.id + ".detail", source=right.source))
+        # Explicit revision plus a compact schedule in an accompanying screenshot.
+        change = re.fullmatch(r"仅(.{2,20})改到\s*(\d{4}-\d\d-\d\d \d\d:\d\d)。?", left.text)
+        if change and right.ocr and not left_ids and not right_ids:
+            lines = right.text.splitlines()
+            rows = [re.fullmatch(r"([^\d\s]{2,20})\s*(\d\d-\d\d(?: \d\d:\d\d)?)", line) for line in lines]
+            if not all(rows) or not any(row[1] == change[1] for row in rows):
+                continue
+            for i, row in enumerate(rows):
+                revised = row[1] == change[1]
+                stamp = change[2] if revised else change[2][:5] + row[2]
+                when = notice_rules.extract_item_deadline("截止 " + stamp)
+                entry = DocumentCandidate(f"{right.id}.row{i}", row[1], "other", right.source,
+                                          row[0], when, True, None if when else stamp, True)
+                candidates.append(entry)
+                if revised:
+                    candidates.append(replace(entry, id=left.id+".revision", source=left.source))
+
+    if absorbed:
+        candidates[:] = [item for i, item in enumerate(candidates) if i not in absorbed]
+
+
+def _layout_candidates(blocks: list[DocumentCandidate]) -> list[DocumentCandidate] | None:
+    """Recover physical paragraphs/pages of one list, keeping citations for each field."""
+    text = contiguous_text(blocks)
+    if not text:
+        return None
+    if shared := document_references(text):
+        tasks = notice_rules.parse_notice_by_rules(text).items
+        if len(tasks) != len(shared.references):
+            return None
+        return [
+            DocumentCandidate(f"{block.id}.{index}", task.text, task.category,
+                              block.source, task.action_evidence or task.text, task.deadline_hint,
+                              block.ocr, task.time_hint, task.needs_review)
+            for index, task in enumerate(tasks) for block in blocks
+        ]
+    layout = read_layout(text)
+    if not layout:
+        return None
+    tasks = notice_rules.parse_notice_by_rules(text).items
+    if len(tasks) != len(layout):
+        return None
+    candidates = []
+    for index, (row, task) in enumerate(zip(layout, tasks)):
+        actions = [b for b in blocks if row.action in b.text]
+        dates = [b for b in blocks if row.timing in b.text]
+        if len(actions) != 1 or len(dates) != 1 or not task.deadline_hint:
+            return None
+        for src in dict.fromkeys([actions[0], dates[0], blocks[0]]):
+            candidates.append(DocumentCandidate(f"{src.id}.{index}", task.text, task.category,
+                                                src.source, row.action, task.deadline_hint, src.ocr,
+                                                task.time_hint, task.needs_review))
+    return candidates
+
+
+def _local_items(blocks: list[DocumentCandidate], timing_notes: dict[str, list[DocumentCandidate]], published):
+    layout = _layout_candidates(blocks)
+    if layout is not None:
+        return merge_document_locally(layout)
+    candidates = []
+    # Only identical text in this document shares parsing. Rebuild the source,
+    # OCR flag and neighbouring evidence for every occurrence.
+    parsed_blocks = {}
+    for block in blocks:
+        cancelled = cancellation_keys(block.text)
+        if cancelled:
+            candidates = [candidate for candidate in candidates if cancellation_identity(candidate.text) not in cancelled]
+        notes = timing_notes.get(block.source)
+        text = "\n".join([block.text, *(note.text for note in notes)]) if notes else block.text
+        parsed = parsed_blocks.get(text)
+        if parsed is None:
+            parsed = notice_rules.parse_notice_by_rules(text, reference_date=published)
+            if len(parsed_blocks) < 512 and len(text) <= 4000:
+                parsed_blocks[text] = parsed
+        for index, item in enumerate(parsed.items, start=1):
+            title = item.text
+            if block.ocr:
+                title = re.sub(r"^去.{1,8}乘生(火?车)$", r"乘\1（站点请核对原图）", title)
+            candidates.append(DocumentCandidate(f"{block.id}.{index}", title, item.category,
+                                                block.source, item.action_evidence or item.text, item.deadline_hint,
+                                                block.ocr, item.time_hint, item.needs_review))
+            if notes and item.action_evidence and item.action_evidence.endswith(notes[-1].text.rstrip("。；;")):
+                action = candidates[-1]
+                candidates.extend(replace(action, id=f"{note.id}.time", source=note.source) for note in notes)
+    _link_neighbors(blocks, candidates)
+    return merge_document_locally(candidates)
+
+
 async def _finish_notice(blocks: list[DocumentCandidate], mode: DocumentMode, agent_enabled: bool,
                          warnings: list[str], timing_notes: dict[str, list[DocumentCandidate]]) -> NoticeParseResponse:
     if not blocks:
@@ -73,31 +221,18 @@ async def _finish_notice(blocks: list[DocumentCandidate], mode: DocumentMode, ag
         for block in blocks:
             _append_evidence(evidence, block.text, block.source, ocr=block.ocr)
         route = "notice/document/agent-review" if mode == "agent" else "notice/document/parse"
-        review = await extract_document_tasks(evidence, now_iso=clock.to_iso(clock.real_now()), route=route)
+        now_iso = clock.to_iso(clock.real_now())
+        review = await extract_document_tasks(evidence, now_iso=now_iso, route=route)
         reason = review.degrade_reason
     used_model = bool(review and review.used_agent)
-    candidates = []
-    for block in blocks:
-        cancelled = cancellation_keys(block.text)
-        if cancelled:
-            candidates = [candidate for candidate in candidates if cancellation_identity(candidate.text) not in cancelled]
-        notes = timing_notes.get(block.source)
-        text = "\n".join([block.text, *(note.text for note in notes)]) if notes else block.text
-        for index, item in enumerate(notice_rules.parse_notice_by_rules(text, reference_date=published).items, start=1):
-            title = item.text
-            if block.ocr:
-                title = re.sub(r"^去.{1,8}乘生(火?车)$", r"乘\1（站点请核对原图）", title)
-            candidates.append(DocumentCandidate(f"{block.id}.{index}", title, item.category,
-                                                block.source, item.action_evidence or item.text, item.deadline_hint,
-                                                block.ocr, item.time_hint, item.needs_review))
-            if notes and item.action_evidence and item.action_evidence.endswith(notes[-1].text.rstrip("。；;")):
-                action = candidates[-1]
-                candidates.extend(replace(action, id=f"{note.id}.time", source=note.source) for note in notes)
-    local_items = merge_document_locally(candidates)
+    if len(blocks) >= 16 or any(len(block.text) >= 4000 for block in blocks):
+        local_items = await run_in_threadpool(_local_items, blocks, timing_notes, published)
+    else:
+        local_items = _local_items(blocks, timing_notes, published)
     if used_model:
         items, restored = reconcile_tasks(review.items, local_items, blocks)
         if restored:
-            warnings.append(f"规则补回 {restored} 项模型未覆盖的事项，请核对原文。")
+            warnings.append(f"规则补回 {restored} 项，请核对原文。")
     else:
         items = local_items
     if any(item.deadline_conflict for item in items):
@@ -106,6 +241,8 @@ async def _finish_notice(blocks: list[DocumentCandidate], mode: DocumentMode, ag
         warnings.extend(review.warnings)
     result_mode = ("agent" if mode == "agent" else "model") if used_model else "rules"
     return NoticeParseResponse(data=_checklist(items), mode=result_mode,
+                               extraction_stats={"model_retained": len(items) - restored if used_model else 0,
+                                                 "rules_added": restored if used_model else len(items)},
                                degraded=bool(reason), degrade_reason=reason, warnings=warnings)
 
 
@@ -115,8 +252,39 @@ async def review_pasted_notice(text: str, *, agent_enabled: bool) -> NoticeParse
     return await _finish_notice(blocks, "agent", agent_enabled, [], {})
 
 
-def _pages(file: BinaryIO, filename: str) -> Iterator[tuple[int, DocumentPage | None]]:
-    with read_document(file, filename) as (total, entries):
+class PageCache:
+    """Application-local, bounded reuse of complete reads. Never cache decisions or dates."""
+    ttl = 120
+    max_pages = 512
+    max_chars = 250_000
+
+    def __init__(self):
+        self.pixels = PixelCache()
+        self._entries = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, key):
+        with self._lock:
+            now = monotonic()
+            while self._entries and now - next(iter(self._entries.values()))[0] >= self.ttl:
+                self._entries.popitem(last=False)
+            entry = self._entries.get(key)
+            return entry[1] if entry else None
+
+    def put(self, key, pages, total):
+        if not pages or total != len(pages) or total > self.max_pages or any(p.warnings for p in pages):
+            return
+        if sum(len(p.text) + len(p.ocr_text) for p in pages) > self.max_chars:
+            return
+        with self._lock:
+            self._entries.pop(key, None)
+            self._entries[key] = monotonic(), tuple(pages)
+            if len(self._entries) > 8:
+                self._entries.popitem(last=False)
+
+
+def _pages(file: BinaryIO, filename: str, *, pixels: PixelCache | None = None, owner: str = "") -> Iterator[tuple[int, DocumentPage | None]]:
+    with read_document(file, filename, pixels=pixels, owner=owner) as (total, entries):
         yield total, None
         for entry in entries:
             yield total, entry
@@ -126,17 +294,33 @@ def _line(event_type: str, **data) -> str:
     return json.dumps({"type": event_type, **data}, ensure_ascii=False) + "\n"
 
 
-async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, agent_enabled: bool):
+async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, agent_enabled: bool,
+                          cache: PageCache | None = None, cache_key=None):
     blocks: list[DocumentCandidate] = []
     timing_notes: dict[str, list[DocumentCandidate]] = defaultdict(list)
     warning_locations: dict[str, list[str]] = defaultdict(list)
     processed = total = 0
-    pages = _pages(file, filename)
+    cached = cache.get(cache_key) if cache else None
+    collected = []
+    pages = (_pages(file, filename, pixels=cache.pixels, owner=cache_key[0])
+             if cache and cache_key else _pages(file, filename))
     try:
-        async for total, page in iterate_in_threadpool(pages):
+        async def read():
+            if cached:
+                yield len(cached), None
+                for page in cached:
+                    yield len(cached), page
+            else:
+                async for count, page in iterate_in_threadpool(pages):
+                    yield count, page
+
+        pending = []
+        async for total, page in read():
             if page is None:
                 yield _line("progress", stage="extract", processed=0, total=total)
                 continue
+            if cache and not cached and total <= cache.max_pages:
+                collected.append(page)
             _append_block(blocks, page.text, page.location)
             if page.timing_for:
                 timing_notes[page.timing_for].append(blocks[-1])
@@ -144,8 +328,16 @@ async def document_events(file: BinaryIO, filename: str, mode: DocumentMode, *, 
             for warning in set(page.warnings):
                 warning_locations[warning].append(page.location)
             processed += 1
-            yield _line("progress", stage="extract", processed=processed, total=total, location=page.location)
+            pending.append(_line("progress", stage="extract", processed=processed, total=total,
+                                 location=page.location))
+            # Cached pages are already in memory. Keep the full NDJSON sequence
+            # but amortize the ASGI send and middleware handshake on that path.
+            if not cached or len(pending) == 16 or processed == total:
+                yield "".join(pending)
+                pending.clear()
 
+        if cache and collected:
+            cache.put(cache_key, collected, total)
         warnings = []
         for warning, locations in warning_locations.items():
             affected = "、".join(locations[:3])

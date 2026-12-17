@@ -39,7 +39,7 @@ _DEADLINE_PATTERNS = [
     (re.compile(r"(\d{1,2})月(\d{1,2})日"), "md"),
 ]
 
-_CUTOFF_BEFORE = re.compile(r"(?:截止(?:时间)?(?:为|是|至|到)?|截至|最迟|不晚于|\bdeadline|\bdue(?:\s+on)?)\s*:?\s*$", re.I)
+_CUTOFF_BEFORE = re.compile(r"(?:截止(?:时间)?(?:为|是|至|到)?|截至|最迟(?:别超过|不超过)?|最晚|不晚于|\bdeadline|\bdue(?:\s+on)?)\s*:?\s*$", re.I)
 _CUTOFF_AFTER = re.compile(r"\s*(?:之前|以前|前(?![台往])|截止)")
 _DATE_WITH_YEAR = r"(\d{4})\s*(?:年|[-/])\s*(\d{1,2})\s*(?:月|[-/])\s*(\d{1,2})(?!\d)"
 _EXPLICIT_DATE = re.compile(r"(?<!\d)" + _DATE_WITH_YEAR)
@@ -83,7 +83,12 @@ def _calendar_dates(text: str, pattern: re.Pattern[str]) -> set[date]:
 
 
 def publication_dates(text: str) -> set[date]:
-    return _calendar_dates(text, _PUBLICATION_DATE)
+    dates = _calendar_dates(text, _PUBLICATION_DATE)
+    if not dates and text[:1].isdigit():
+        header = re.match(_DATE_WITH_YEAR + r"日?(?:[（(]周.[）)])?\s*(?:[\u4e00-\u9fff]{0,8}(?:通知|更新))?(?:[:：，,]|(?=今晚))", text)
+        if header:
+            dates.update(_calendar_dates(header[0], _EXPLICIT_DATE))
+    return dates
 
 
 def explicit_dates(text: str) -> set[date]:
@@ -173,6 +178,8 @@ def extract_item_deadline(text: str, *, published: date | None = None) -> dateti
 
 
 def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[datetime | None, str | None]:
+    text = text.replace("今晚", "今天晚上").replace("明晚", "明天晚上")
+    text = re.sub(r"中午(?=前)", "中午12点", text)
     conditional = bool(CONDITION.match(text))
     text = CONDITION.sub("", text, count=1)
     deadline = extract_item_deadline(text, published=published)
@@ -189,7 +196,7 @@ def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[
     time_text = unicodedata.normalize("NFKC", preceding if linked or attendance else text)
     dates = list(_WHEN.finditer(time_text))
     if not dates:
-        event_hint = re.search(r"下班后|下课后|下课前|来取前|取走前", time_text)
+        event_hint = re.search(r"下班前|下班后|下课后|下课前|来取前|取走前", time_text)
         exact = clock_from_quote(time_text)
         return None, event_hint[0] if event_hint else (f"{exact:%H:%M}" if exact else None)
     if len(dates) != 1:
@@ -209,9 +216,13 @@ def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[
         linked_deadline = extract_item_deadline(f"截止 {time_text[match.start():]}", published=published)
         if linked_deadline is not None:
             return linked_deadline, None
+    if not cutoff and day and clock_match and re.match(r"交.{1,12}给", after):
+        cutoff = True
     if not conditional and cutoff and day and exact and clock_match and not re.search(r"[:：]|左右|大约|差不多|(?:UTC|GMT)|[+-]\d", tail, re.I):
         return datetime.combine(day, exact, tzinfo=now.tzinfo), None
     date_label = day.isoformat() if day else match[0].strip().replace("凋", "周")
+    if event := re.match(r"\s*(下班前|下课前|下班后|下课后)", tail):
+        return None, f"{date_label} {event[1]}"
     if exact and clock_match:
         date_label += f" {exact:%H:%M}"
     elif clock_match:
@@ -221,6 +232,35 @@ def _timing(text: str, published: date | None, *, preceding: str = "") -> tuple[
         if period:
             date_label += f" {period[1]}"
     return None, f"{date_label} 之前" if cutoff else date_label
+
+
+_SHIFTED_CUTOFF = re.compile(r"(?:期限|截止(?:时间|日期)?)从[^，,。；]{4,42}?(?:挪到|改为|延至|推迟到)([^，,。；]+)")
+
+
+def quoted_cutoff(text: str, *, contexts: list[str] | None = None) -> datetime | None:
+    """A surrounding cutoff label may qualify only a fully cited replacement timestamp."""
+    if mentions_revocation(text):
+        return None
+    if not re.search(r"期限|截止|最晚|最迟|不晚于", text) and not contexts:
+        return None
+    revisions = set()
+    for context in contexts or [text]:
+        for revision in _SHIFTED_CUTOFF.finditer(context):
+            new = revision[1]
+            day, hour = _WHEN.match(new), _HUMAN_CLOCK.search(new)
+            if not day or not hour or hour.start() < day.end():
+                return None
+            stamp = new[:hour.end()]
+            if stamp not in text or len(explicit_dates(stamp)) != 1:
+                return None
+            revisions.add(_timing("截止" + new, None)[0])
+    if revisions:
+        return revisions.pop() if len(revisions) == 1 else None
+    if not re.search(r"期限|截止|最晚|最迟|不晚于", text):
+        return None
+    if len(explicit_dates(text)) != 1 or len(_HUMAN_CLOCK.findall(text)) != 1:
+        return None
+    return _timing(text, None)[0]
 
 
 def _classify_line(line: str) -> str:
@@ -251,9 +291,60 @@ def extract_deadline_hint(text: str, *, require_time: bool = False) -> datetime 
     return None
 
 
+# Single-line, unconditional deliveries with complete ISO times. Any unsupported
+# row invalidates the shortcut for the whole notice (including later revisions).
+_STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}"
+_SIMPLE_OBJECT = r"(?:提交|上传|发送|上交)[\u4e00-\u9fffA-Za-z0-9 _-]{1,90}"
+_DIRECT_ROW = re.compile(
+    rf"(?:请(?:在|于)({_STAMP})前({_SIMPLE_OBJECT})"
+    rf"|(请?{_SIMPLE_OBJECT})[，,]\s*截止[：:]?\s*({_STAMP})(?:[，,]使用 [A-Za-z0-9]+)?"
+    rf"|({_SIMPLE_OBJECT}) \| 截止：({_STAMP}) \| ([A-Za-z0-9]+))")
+_COMPLEX_ROW = re.compile(r"取消|已|作废|改为|恢复|截止时间取消|不|别|无需|无须|示例|样例|过期|失效|仅供|上次|参考|如果|待定")
+
+
+def direct_deliveries(text: str) -> list[ChecklistItem] | None:
+    if "\n" not in text or _COMPLEX_ROW.search(text):
+        return None
+    items = []
+    times = {}
+    seen = set()
+    for row in text.splitlines():
+        row = row.strip().removesuffix("。")
+        if not items and " | " in row and row.partition(" | ")[0] in {"任务", "交付事项", "事项", "提交事项"}:
+            continue
+        if not row:
+            continue
+        match = _DIRECT_ROW.fullmatch(row)
+        if not match:
+            return None
+        stamp = match[1] or match[4] or match[6]
+        if stamp not in times:
+            try:
+                times[stamp] = datetime.fromisoformat(stamp + "+08:00")
+            except ValueError:
+                return None
+        title = match[2] or (row if match[3] else f"{match[5]}，{match[7]}")
+        if (title, stamp) not in seen:
+            seen.add((title, stamp))
+            items.append(ChecklistItem(text=title, category="deliverable", action_evidence=row,
+                                       deadline_hint=times[stamp]))
+    return items
+
+
+def apply_shift(deadline: datetime | None, shift: timedelta | None) -> tuple[datetime | None, str | None]:
+    if deadline is None or shift is None:
+        return deadline, None
+    try:
+        return deadline + shift, None
+    except OverflowError:
+        return None, "改期超出日期范围，请核对"
+
+
 def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
                           reference_date: date | None = None) -> NoticeParseResult:
     """Keep requests and their constraints, excluding surrounding conversation."""
+    if extract_deadline and (direct := direct_deliveries(notice_text)) is not None:
+        return _notice_result(direct)
     anchors = publication_dates(notice_text) if extract_deadline else set()
     published = next(iter(anchors)) if len(anchors) == 1 else (reference_date if not anchors else None)
     items: list[ChecklistItem] = []
@@ -267,9 +358,16 @@ def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
             hint = timing_text
         elif extract_deadline:
             deadline, hint = _timing(timing_text, published, preceding=action.preceding)
+            if not deadline and "从" in timing_text and _SHIFTED_CUTOFF.search(timing_text):
+                if shifted := quoted_cutoff(timing_text):
+                    deadline, hint = shifted, None
             if conditional and deadline:
                 deadline, hint = None, f"{clock.format_local_deadline(deadline)} 之前"
+        if deadline and action.shift is not None:
+            deadline, hint = apply_shift(deadline, action.shift)
         title = action.title
+        if "语音转录" in title:
+            title = title.replace("签到婊", "签到表")
         if deadline is not None and " | " in title:
             title = "，".join(field.strip() for field in title.split(" | ") if field.strip() and not field.lstrip().startswith("截止："))
         key = (title, deadline, hint)
@@ -278,8 +376,12 @@ def parse_notice_by_rules(notice_text: str, *, extract_deadline: bool = True,
         seen.add(key)
         items.append(ChecklistItem(
             text=title, category=_classify_line(title), deadline_hint=deadline, time_hint=hint, action_evidence=action.evidence[:240],
-            needs_review=bool(conditional or unset or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12[:：]|十二点)", hint)))))
+            needs_review=bool(conditional or action.evidence.startswith("只有") or unset or (hint and re.search(r"(?:晚上|傍晚|晚间)\s*(?:12[:：]|十二点)", hint)))))
 
+    return _notice_result(items)
+
+
+def _notice_result(items):
     # The legacy whole-notice field is safe only when every action shares that cutoff.
     deadlines = {item.deadline_hint for item in items}
     deadline = next(iter(deadlines)) if len(deadlines) == 1 else None

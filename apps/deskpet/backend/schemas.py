@@ -97,6 +97,7 @@ class NoticeParseRequest(BaseModel):
 
 class NoticeParseResponse(BaseModel):
     data: NoticeParseResult
+    extraction_stats: dict[str, int] = Field(default_factory=dict)
     degraded: bool = Field(
         False, description="是否降级（模型不可用/校验失败→规则兜底）")
     degrade_reason: str = Field("", description="降级原因（答辩可讲）")
@@ -109,10 +110,13 @@ class ChecklistConfirmRequest(BaseModel):
     items: list[ChecklistItem]
     deadline_override: Optional[datetime] = None
     confirmation_id: UUID | None = None
+    notice_digest: str | None = Field(None, pattern="^[0-9a-f]{64}$")
+    duplicate_policy: Literal["ask", "skip", "create"] = "ask"
 
 
 class ChecklistConfirmResponse(BaseModel):
     created: list[TodoItem]
+    duplicates: list[TodoItem] = Field(default_factory=list)
 
 
 # ===========================================================================

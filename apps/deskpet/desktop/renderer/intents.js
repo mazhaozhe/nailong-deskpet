@@ -24,7 +24,8 @@ const OPEN_ALLOWED_HOSTS = Object.freeze([
   'creativecommons.org'   // 关于页的许可链接，属本项目自有署名链接
 ]);
 
-const OPEN_VERBS = ['打开', '访问', '帮我开', '给我开', '去看看', '看看', 'open'];
+const OPEN_VERB = /打开|访问|帮我开|给我开|去看看|看看|\bopen\b/i;
+const NO_LOCAL_ACTION = /不(?:要|用|必|需要|许|准|想|能|再|可|打开|访问)|别(?:再|帮我|给我|直接|自动)?(?:开|打开|访问|导出|写|玩)|勿|禁止|没说|算了|取消|示例|样例|举例|审批|批准|引文|引用|不要照做|\b(?:not|never|don['’]t)\b/i;
 const URL_RE = /https?:\/\/[^\s"'<>()（）【】，。；、]+/i;
 
 // 内网 / 本机 / 保留地址：一律拒绝（https + 白名单两重之外再加一道）
@@ -73,8 +74,8 @@ function detectOpenIntent(text, { fromModel = false } = {}) {
   const body = String(text || '');
   const url = extractUrl(body);
   if (!url) return null;
-  const lowered = body.toLowerCase();
-  if (!OPEN_VERBS.some((verb) => lowered.includes(verb))) return null;
+  const request = body.replace(URL_RE, ' ');
+  if (URL_RE.test(request) || NO_LOCAL_ACTION.test(request) || !OPEN_VERB.test(request)) return null;
   return { url, allowed: isAllowedExternalUrl(url) };
 }
 
@@ -89,6 +90,7 @@ const TASK_RULES = [
  */
 function detectTaskIntent(text) {
   const body = String(text || '');
+  if (NO_LOCAL_ACTION.test(body)) return null;
   for (const rule of TASK_RULES) {
     if (rule.re.test(body)) return { kind: rule.kind, label: rule.label };
   }

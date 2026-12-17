@@ -379,3 +379,80 @@ test('服务在文档处理中报错时展示具体原因', async () => {
     /无法读取加密 PDF/
   );
 });
+
+test('需核对的卡片保留小字提示，删除后只提交剩余事项，无额外勾选', async () => {
+  const nodes = [];
+  const controls = { '#confirmChecklist': {}, '#checklist': { replaceChildren() {} },
+    '#checklistHelp': {}, '#addChecklistItem': { focus() {} } };
+  const { DeskpetApp } = documentRenderer(undefined, {
+    querySelector: key => controls[key], querySelectorAll: () => [],
+    createDocumentFragment: () => ({ append() {} }),
+    createElement(tag) {
+      const node = { tag, append() {}, setAttribute() {}, remove() {},
+        addEventListener(event, handler) { this[event] = handler; } };
+      nodes.push(node);
+      return node;
+    }
+  });
+  const posts = [];
+  const app = Object.assign(Object.create(DeskpetApp.prototype), {
+    checklist: [{text:'提交票据'}, {text:'领取钥匙', needs_review:true}],
+    checklistReady: true, api: { async post(url, data) { posts.push(data); return {created:[{}]}; } },
+    machine: {state:'notice'}, setNoticeBusy() {}, loadTodos() {}, loadGrowth() {},
+    clearNotice() { this.resetChecklist(); }, renderTodoStrip() {}, feedback() {}, toast() {},
+    pendingTodos() {return [];}, setBubble() {}, reminderLine() {}, nearestDeadline() {}, showView() {}
+  });
+  app.renderChecklist();
+  assert.ok(nodes.some(n => n.tag === 'small' && n.textContent.includes('请核对原文')));
+  assert.ok(!nodes.some(n => n.type === 'checkbox'));
+  assert.equal(controls['#confirmChecklist'].textContent,'加入待办（2）');
+  nodes.find(n => n.className === 'danger check-delete').click();
+  assert.equal(posts.length, 0);
+  assert.equal(controls['#confirmChecklist'].textContent,'加入待办（1）');
+  await app.confirmChecklist();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].items.length, 1);
+  assert.equal(posts[0].items[0].text, '领取钥匙');
+  assert.equal(app.checklist.length, 0);
+  assert.equal(app.checklistConfirmation, null);
+});
+
+test('否定、引用、审批和路径中的动词不能直接触发本地动作', () => {
+  const intents = require('../../apps/deskpet/desktop/renderer/intents.js');
+  const site = 'https://github.com/open-source';
+  assert.equal(intents.detectOpenIntent('请打开 ' + site).allowed, true);
+  for (const text of ['请不要打开 ', '我没说要打开 ', '示例：打开 ', '等待审批后打开 ', '仅记录 ', 'do not open ']) {
+    assert.equal(intents.detectOpenIntent(text + site), null);
+  }
+  assert.equal(intents.detectOpenIntent('打开 ' + site + '，算了别开'), null);
+  assert.equal(intents.detectTaskIntent('先不要导出'), null);
+  assert.equal(intents.detectTaskIntent('帮我导出').kind, 'doc');
+});
+
+test('审批窗超时关闭并释放请求，迟到的确认无效', async () => {
+  const main = fs.readFileSync(path.resolve(__dirname, '../../apps/deskpet/desktop/main.js'), 'utf8');
+  const code = main.slice(main.indexOf('function openApprovalDialog('), main.indexOf('// Key 输入框'));
+  const pendingApprovals = new Map();
+  let fire;
+  let closed = false;
+  class Dialog extends require('node:events').EventEmitter {
+    webContents = this;
+    setMenuBarVisibility() {}
+    async loadFile() {}
+    isDestroyed() { return closed; }
+    destroy() { closed = true; this.emit('closed'); }
+  }
+  const open = vm.runInNewContext(code + '\nopenApprovalDialog', {
+    BrowserWindow: Dialog, mainWindow: null, pendingApprovals, path, __dirname, crypto: webcrypto,
+    setTimeout: (fn,ms) => { assert.equal(ms,60000); fire = fn; return 1; },
+    clearTimeout: () => {}
+  });
+  const result = open({ action_requests:[{}] });
+  const finish = [...pendingApprovals.values()][0];
+  assert.equal(typeof fire, 'function');
+  fire();
+  finish([{type:'approve'}]);
+  assert.equal(await result, null);
+  assert.equal(closed, true);
+  assert.equal(pendingApprovals.size, 0);
+});

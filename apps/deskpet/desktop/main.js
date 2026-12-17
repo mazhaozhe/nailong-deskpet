@@ -487,10 +487,12 @@ function openApprovalDialog(payload) {
     const finish = (decisions) => {
       if (settled) return;
       settled = true;
+      clearTimeout(expiration);
       pendingApprovals.delete(token);
       try { if (!dialogWindow.isDestroyed()) dialogWindow.destroy(); } catch {}
       resolve(decisions);   // null = 用户关窗/取消 → 渲染层按全部拒绝提交
     };
+    const expiration = setTimeout(() => finish(null), 60000);
     pendingApprovals.set(token, finish);
     dialogWindow.once('ready-to-show', () => {
       dialogWindow.show();
@@ -622,13 +624,14 @@ async function runSmokeTest() {
       };
       $('#petCanvas').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
       const opened = !$('#panel').hidden;
-      // 样例按钮由渲染层异步生成（app.js renderNoticeSamples → dataset.sample），
-      // 固定 sleep 会跟它抢跑：启动慢一点就 null.click() 直接抛错。
-      for (let i = 0; i < 100 && !$('[data-sample]'); i += 1) await wait(100);
-      $('[data-sample]').click();
+      const input = $('#noticeText');
+      if (!input) throw new Error('通知输入 #noticeText 缺失');
+      input.value = '请提交报名表。请上传活动照片。请打印参赛证。请归还钥匙。';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       const sampleOnlyFills = $('#noticeText').value.length > 0 && $$('#todoList .todo-item').length === 0;
       $('#parseNotice').click();
       for (let i = 0; i < 100 && !$('#checklist').children.length; i += 1) await wait(100);
+      if (!$('#checklist').children.length) throw new Error('拆解 #checklist 超时 10s ' + $('#parseStatus').textContent);
       const parsed = {
         decisionStates: $('#decisionChain').children.length,
         checklistItems: $('#checklist').children.length,

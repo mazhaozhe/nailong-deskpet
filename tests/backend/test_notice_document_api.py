@@ -23,7 +23,7 @@ def test_partial_model_review_cannot_erase_other_detected_actions(document_clien
     filenames = {"trip.pdf": [DocumentPage("第 1 页", intro + handoff, photo)],
                  "trip.docx": [DocumentPage("第 1 段", intro), DocumentPage("第 2 段", "", photo), DocumentPage("第 3 段", handoff)]}
 
-    def pages(_file, filename):
+    def pages(_file, filename, *, pixels=None, owner=""):
         entries = filenames[filename]
         yield len(entries), None
         for page in entries:

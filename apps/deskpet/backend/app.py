@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from threading import Lock
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
@@ -24,7 +25,14 @@ from apps.deskpet.backend.auth import auth_middleware
 async def lifespan(_app: FastAPI):
     with closing(storage.get_connection()) as conn:
         storage.init_schema(conn)
-    yield
+        # Reuse only this read-only handle. Mutations keep their own transactions.
+        conn.execute("PRAGMA query_only=ON")
+        _app.state.todo_reader_lock = Lock()
+        _app.state.todo_reader = conn
+        try:
+            yield
+        finally:
+            _app.state.todo_reader = None
 
 
 def create_app() -> FastAPI:

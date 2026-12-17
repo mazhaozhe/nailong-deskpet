@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+import unicodedata
 import json
 import os
 import sqlite3
@@ -107,7 +110,12 @@ def _has_todo_time_hint(conn: sqlite3.Connection) -> bool:
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    if intimacy.schema_is_current(conn) and _has_todo_time_hint(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS notice_requests (
+        user_id TEXT NOT NULL, confirmation_id TEXT NOT NULL, digest TEXT,
+        fingerprint TEXT NOT NULL, PRIMARY KEY(user_id, confirmation_id))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notice_digest ON notice_requests(user_id, digest)")
+    if intimacy.schema_is_current(conn) and _has_todo_time_hint(conn) and conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_pending_created','idx_pending_due')").fetchone()[0] == 2:
         return
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -122,6 +130,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
             intimacy.migrate(conn, clock.real_now())
         if not _has_todo_time_hint(conn):
             conn.execute("ALTER TABLE todos ADD COLUMN time_hint TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_created ON todos(user_id,created_at) WHERE status='pending'")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_due ON todos(user_id,created_at) "
+                     "WHERE status='pending' AND deadline IS NOT NULL")
 
 
 # ===========================================================================
@@ -180,27 +191,55 @@ def create_todo(conn: sqlite3.Connection, user_id: str, *,
 def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
                         items: list[tuple[str, datetime | None, str | None]],
                         confirmation_id: str | None) -> list[TodoItem]:
+    return confirm_notice(conn, user_id, items=items, confirmation_id=confirmation_id)[0]
+
+
+class ConfirmationConflict(ValueError):
+    pass
+
+
+def _notice_title(text):
+    title = " ".join(unicodedata.normalize("NFC", text).split())
+    # Only compare inside a single source digest. Retain recipient, quantity and channel.
+    return re.sub(r"^(?:请)?(?:将|把)([^，。；,]{1,60}?)(上传|提交|发送|寄送|交)(?=到|至|给|$)",
+                  r"\2\1", title)
+
+
+def confirm_notice(conn, user_id, *, items, confirmation_id, notice_digest=None, duplicate_policy="ask"):
+    """Serialize the decision and write. Old clients without a digest retain independent submissions."""
     if not items and confirmation_id is None:
-        return []
+        return [], []
+    fingerprint = hashlib.sha256(json.dumps([notice_digest, items, duplicate_policy],
+                                             default=str, ensure_ascii=False).encode()).hexdigest()
     get_or_create_user(conn, user_id)
     with conn:
-        if confirmation_id is not None:
-            # 与待办写入共用一个事务。并发请求只能有一个成功登记此编号。
-            key = (user_id, confirmation_id)
-            claimed = conn.execute(
-                "INSERT INTO notice_confirmations(user_id, confirmation_id) VALUES(?,?) "
-                "ON CONFLICT(user_id, confirmation_id) DO NOTHING", key).rowcount == 1
-            if not claimed:
-                receipt = conn.execute(
-                    "SELECT todo_ids FROM notice_confirmations WHERE user_id=? AND confirmation_id=?",
-                    key).fetchone()
-                existing = []
-                for todo_id in json.loads(receipt["todo_ids"]):
-                    todo = get_todo(conn, user_id, todo_id)
-                    if todo is not None:
-                        existing.append(todo)
-                return existing
+        conn.execute("BEGIN IMMEDIATE")
+        key = (user_id, confirmation_id or str(uuid.uuid4()))
+        receipt = conn.execute(
+            "SELECT todo_ids, fingerprint FROM notice_confirmations LEFT JOIN notice_requests "
+            "USING(user_id,confirmation_id) WHERE user_id=? AND confirmation_id=?", key).fetchone()
+        if receipt:
+            if receipt["fingerprint"] and receipt["fingerprint"] != fingerprint:
+                raise ConfirmationConflict("确认编号已用于另一份清单")
+            return [todo for tid in json.loads(receipt["todo_ids"])
+                    if (todo := get_todo(conn, user_id, tid)) is not None], []
 
+        if notice_digest and duplicate_policy != "create":
+            rows = conn.execute(
+                "SELECT t.* FROM notice_requests r JOIN notice_confirmations c USING(user_id,confirmation_id) "
+                "JOIN json_each(c.todo_ids) j JOIN todos t ON t.id=j.value AND t.user_id=r.user_id "
+                "WHERE r.user_id=? AND r.digest=? AND t.status='pending'", (user_id, notice_digest))
+            active = {}
+            for row in rows:
+                active.setdefault(_notice_title(row["title"]), []).append(_row_to_todo(row))
+            conflicts = [todo for title in dict.fromkeys(_notice_title(i[0]) for i in items)
+                         for todo in active.get(title, ())]
+            if conflicts and duplicate_policy == "ask":
+                return [], conflicts
+            items = [item for item in items if _notice_title(item[0]) not in active]
+        confirmation_id = key[1]
+        conn.execute("INSERT INTO notice_confirmations(user_id, confirmation_id) VALUES (?,?)", key)
+        conn.execute("INSERT INTO notice_requests VALUES (?,?,?,?)", (*key, notice_digest, fingerprint))
         created = [
             _insert_todo(conn, user_id, title=title, deadline=deadline, gap="", source="notice", time_hint=time_hint)
             for title, deadline, time_hint in items
@@ -209,7 +248,7 @@ def create_notice_todos(conn: sqlite3.Connection, user_id: str, *,
             conn.execute(
                 "UPDATE notice_confirmations SET todo_ids=? WHERE user_id=? AND confirmation_id=?",
                 (json.dumps([todo.id for todo in created]), user_id, confirmation_id))
-        return created
+        return created, []
 
 
 def _insert_todo(conn: sqlite3.Connection, user_id: str, *,
@@ -246,18 +285,26 @@ def chat_profile(conn: sqlite3.Connection, user_id: str) -> tuple[int, float]:
     return clock.known_days(first_seen, clock.real_now()), state["score"] / intimacy.UNIT
 
 
-def pending_summary(conn: sqlite3.Connection, user_id: str, limit: int) -> tuple[int, list[str], tuple[str, datetime] | None]:
-    """一次只读查询，按创建顺序取标题，跨时区比较实际截止时刻。"""
-    rows = conn.execute(
-        "SELECT title, deadline FROM todos WHERE user_id=? AND status=? ORDER BY created_at, rowid",
-        (user_id, TodoStatus.PENDING.value))
+def pending_summary(conn: sqlite3.Connection, user_id: str, limit: int, *, times=None) -> tuple[int, list[str], tuple[str, datetime] | None]:
+    """Keep count, preview and deadline rows in the same SQLite statement snapshot."""
+    rows = conn.execute("""
+        SELECT 0, count(*), NULL FROM todos INDEXED BY idx_pending_created WHERE user_id=? AND status='pending'
+        UNION ALL SELECT 1, title, deadline FROM (
+            SELECT title, deadline FROM todos WHERE user_id=? AND status='pending'
+            ORDER BY created_at, rowid LIMIT ?)
+        UNION ALL SELECT 2, title, deadline FROM (
+            SELECT title, deadline FROM todos INDEXED BY idx_pending_due
+            WHERE user_id=? AND status='pending' AND deadline IS NOT NULL ORDER BY created_at, rowid)
+        """, (user_id, user_id, max(0, limit), user_id))
+    count = rows.fetchone()[1]
     titles = []
     nearest = None
-    count = 0
-    for count, (title, deadline) in enumerate(rows, 1):
-        if count <= limit:
+    for kind, title, deadline in rows:
+        if kind == 1:
             titles.append(title)
-        if deadline:
+            if times is not None:
+                times.append(clock.format_local_deadline(intimacy.aware(deadline)) if deadline else "")
+        elif deadline:
             stamp = intimacy.aware(deadline)
             if nearest is None or stamp < nearest[1]:
                 nearest = (title, stamp)
