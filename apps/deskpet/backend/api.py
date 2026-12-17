@@ -214,9 +214,7 @@ async def parse_notice(req: NoticeParseRequest,
 
         return await review_pasted_notice(text, agent_enabled=agent_runtime.AgentRuntime.get_mode())
 
-    from apps.deskpet.backend.notice_projection import project
-    now = clock.real_now()
-    now_iso = clock.to_iso(now)
+    now_iso = clock.to_iso(clock.real_now())
     out = await gateway.invoke(
         schema=NoticeParseResult,
         messages=notice_to_checklist.build_messages(text, now_iso),
@@ -225,21 +223,18 @@ async def parse_notice(req: NoticeParseRequest,
     if out.data is not None:
         from apps.deskpet.backend.notice_document_agent import ground_pasted_tasks
 
-        lineage = []
-        data, restored = ground_pasted_tasks(out.data, text, now_iso, lineage=lineage)
+        data, restored = ground_pasted_tasks(out.data, text, now_iso)
         if out.data.items and not data.items:
-            response = NoticeParseResponse(data=data, mode="rules", degraded=True,
-                                           degrade_reason="模型行动引用核对失败，已保留本地清单")
-        else:
-            response = NoticeParseResponse(data=data, mode="model", degraded=out.degraded,
-                                           extraction_stats={"model_retained": len(data.items) - restored,
-                                                             "rules_added": restored},
-                                           degrade_reason=out.degrade_reason,
-                                           warnings=[f"规则补回 {restored} 项，请核对原文。"] if restored else [])
-        return project(response, now=now, source_text=text, lineage=lineage)
-    response = NoticeParseResponse(data=parse_notice_by_rules(text), mode="rules",
-                                   degraded=True, degrade_reason=out.degrade_reason)
-    return project(response, now=now, source_text=text)
+            return NoticeParseResponse(data=parse_notice_by_rules(text), mode="rules",
+                                       degraded=True, degrade_reason="模型行动引用核对失败，已保留本地清单")
+        return NoticeParseResponse(data=data, mode="model", degraded=out.degraded,
+                                   extraction_stats={"model_retained": len(data.items) - restored,
+                                                     "rules_added": restored},
+                                   degrade_reason=out.degrade_reason,
+                                   warnings=[f"规则补回 {restored} 项，请核对原文。"] if restored else [])
+    return NoticeParseResponse(
+        data=parse_notice_by_rules(text),
+        mode="rules", degraded=True, degrade_reason=out.degrade_reason)
 
 
 @router.post("/notice/document")

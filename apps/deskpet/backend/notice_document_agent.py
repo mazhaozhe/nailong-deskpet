@@ -7,20 +7,16 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Iterator, Literal, Sequence
 
-from pydantic import AwareDatetime, BaseModel, Field, StrictInt
+from pydantic import AwareDatetime, BaseModel, Field
 
 from apps.deskpet.backend import clock, notice_rules
 from apps.deskpet.backend.llm import gateway
-from apps.deskpet.backend.notice_review import distinct_quote, reviewable_quote
-from apps.deskpet.backend.notice_support import contradiction, supported_span, wait_for_event
 from apps.deskpet.backend.prompts.notice_to_checklist import REFERENCE_GUIDE
 from apps.deskpet.backend.notice_layout import cited_upload
-from apps.deskpet.backend.notice_records import collect_records
-from apps.deskpet.backend.notice_sittings import named_sitting
 from apps.deskpet.backend.models import ChecklistItem, NoticeParseResult
 from apps.deskpet.backend.notice_actions import (
     ACTION,
@@ -34,13 +30,10 @@ from apps.deskpet.backend.notice_actions import (
     closed_actions,
     compact_quote,
     delivery_pair,
-    explicit_request,
-    exemption_only,
     has_deadline_shift,
     NoticeEvidence,
     resolve_recipient,
     revised_cutoff,
-    same_conditional_request,
 )
 
 
@@ -72,28 +65,6 @@ def contiguous_text(blocks: Sequence[DocumentCandidate]) -> str | None:
     return "\n".join(block.text for block in blocks)
 
 
-def adjacent_requests(blocks: Sequence[DocumentCandidate]) -> dict[str, tuple[DocumentCandidate, str]]:
-    """Join exactly one contextual pair. Key by the action block, never by title."""
-    result = {}
-    for left, right in zip(blocks, blocks[1:]):
-        if (len(left.text) + len(right.text) > 512 or
-                not any(marker in right.text for marker in ("它", "回", "回复"))):
-            continue
-        if not contiguous_text((left, right)):
-            continue
-        earlier = left.text.strip().rstrip("。；;！!")
-        current = right.text.strip().rstrip("。；;！!")
-        if right.ocr:
-            # Only use unwrapped text if it forms one closed request below.
-            current = re.sub(r"(?<=[，,复个句])\s*\n\s*", "", current)
-        if any(re.search(r"[。；;！!？?\n]", value) for value in (earlier, current)):
-            continue
-        bound = explicit_request(current, earlier)
-        if bound and bound != explicit_request(current):
-            result[right.id] = left, earlier + "。" + current
-    return result
-
-
 def document_references(text: str | None) -> NoticeEvidence | None:
     if not text or len(text) > 4096 or not any(w in text for w in ("前者", "后者", "比这", "比它", "【")):
         return None
@@ -109,7 +80,6 @@ class ReviewedCandidate:
     deadline_conflict: bool
     needs_review: bool
     time_hint: str | None = None
-    model_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +109,7 @@ class ExtractedTasks(BaseModel):
     items: list[ExtractedTask]
 
 
-_RELATIVE_DAY = re.compile(notice_rules._RELATIVE_LABEL)
+_RELATIVE_DAY = re.compile(r"今天|明天|后天|(?:本|这|下)?(?:周|凋|星期)[一二三四五六日天]")
 _EXACT_TIME = re.compile(r"\d{1,2}[:：]\d{2}|[零〇一二两三四五六七八九十0-9]{1,3}\s*(?:点|时(?!间))")
 _CLOCK_TIME = re.compile(
     r"(凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})"
@@ -155,50 +125,31 @@ def _relative_dates(evidence: Sequence[DocumentCandidate], now_iso: str) -> dict
     if len(published_dates) > 1:
         return {}
     today = next(iter(published_dates)) if len(published_dates) == 1 else clock.shanghai_date(clock.parse_iso(now_iso))
-    labels = ["今天", "明天", "次日", "后天"]
-    labels.extend(prefix + day for prefix in ("周", "本周", "这周", "下周") for day in "一二三四五六日")
-    return {label: notice_rules._relative_date(label, today) for label in labels}
+    dates = {word: today + timedelta(days=i) for i, word in enumerate(("今天", "明天", "后天"))}
+    monday = today - timedelta(days=today.weekday())
+    for i, weekday in enumerate("一二三四五六日"):
+        dates["周" + weekday] = today + timedelta(days=(i - today.weekday()) % 7)
+    for prefix, offset in (("本周", 0), ("这周", 0), ("下周", 7)):
+        for i, weekday in enumerate("一二三四五六日"):
+            dates[prefix + weekday] = monday + timedelta(days=i + offset)
+    return dates
 
 
 def _task_time(task: ExtractedTask | ChecklistItem, sources: Sequence[NoticeEvidence], dates: dict[str, date],
                *, deadline: datetime | None) -> tuple[datetime | None, str | None, bool]:
-    if (event := wait_for_event(task.action_evidence or "")) and not _CUTOFF.search(task.action_evidence):
-        return None, event, bool(task.time_hint and task.time_hint != event)
     # A uniquely identified row has its own independently verified date.
     # Conflicting schedules in different blocks cannot borrow each other's cutoffs.
     schedules = {(row.timing, row.shift) for source in sources for row in source.layout
                  if row.number and task.action_evidence == row.action and task.text == row.text}
     schedules.update((r.timing, r.shift) for source in sources for r in source.references
                      if task.action_evidence == r.spans[0] and task.text == r.title)
-    published = None
-    for source in sources:
-        request = source.requests.get(compact_quote(task.action_evidence or ""))
-        if request and request.title == task.text:
-            # The relative-date table may have fallen back to the receipt day.
-            # Only grant a binding a hard cutoff on an explicit, unambiguous publication.
-            if request.timing and dates.get("今天"):
-                anchors = set().union(*(notice_rules.publication_dates(s.source) for s in sources))
-                if anchors == {dates["今天"]}:
-                    published = dates["今天"]
-            if request.planned:
-                due, hint = notice_rules.linked_time(request.planned, "截止 " + request.timing if request.timing else "", published)
-                return due, hint, False
-            if request.sittings:
-                # The only accepted clock comes from the matched occurrence, never the proposed deadline.
-                if task.time_hint in request.sittings:
-                    return None, notice_rules._timing(task.time_hint, None)[1], False
-                return None, None, False
-            schedules.add((request.timing, request.shift))
     if schedules:
         if len(schedules) != 1:
             return None, None, True
         timing, shift = schedules.pop()
         if not timing:
-            # Only the verified title of this binding can supply a soft schedule.
-            # The model's timestamp alone never grants eligibility for a reminder.
-            _, hint = notice_rules._timing(task.text, dates.get("今天"))
-            return None, hint, False
-        base, hint = notice_rules._timing("截止 " + timing, published)
+            return None, None, False
+        base, hint = notice_rules._timing("截止 " + timing, None)
         if not base:
             return None, hint, True
         when, hint = notice_rules.apply_shift(base, shift)
@@ -210,27 +161,6 @@ def _task_time(task: ExtractedTask | ChecklistItem, sources: Sequence[NoticeEvid
     if not quote:
         return None, None, True
     action = "".join((task.action_evidence or "").split())
-    if action and re.match(r"^(?:[今明][晚早晨]|今天|明天|后天)", quote):
-        # Bind a spoken time to the same action, never to another sentence.
-        own = [s for s in sources if any(
-            action in part and (quote in action or (action in quote and quote in part)
-                                or quote + action in part or quote + "，" + action in part)
-            for part in re.split(r"[。；;！!?？\n]", s.source.replace(" ", "")))]
-        linked = not own and len(sources) == 1 and sources[0].links_note(action, quote)
-        if linked:
-            own = [sources[0]]
-        if len(own) == 1 and not notice_rules.mentions_revocation(own[0].source):
-            publications = notice_rules.publication_dates(own[0].source)
-            base = next(iter(publications)) if len(publications) == 1 else None
-            value, label = notice_rules._timing(quote, base)
-            if linked:
-                return None, label or (clock.format_local_deadline(value) + " 之前" if value else None), True
-            if label and not value and not _EXACT_TIME.search(quote) and not _CUTOFF.search(quote):
-                return None, label, bool(deadline)
-            if label and re.search(r"\d\d:\d\d", label) and not (deadline and base):
-                return None, label, bool(deadline)
-            if value and deadline and not CONDITION.match(action) and not CONDITION.match(own[0].source):
-                return value, label, value != deadline
     contexts = [clause for source in sources for clause in source.time_contexts(quote, action)
                 if not notice_rules.mentions_revocation(clause)]
     if not contexts:
@@ -281,9 +211,6 @@ def _task_time(task: ExtractedTask | ChecklistItem, sources: Sequence[NoticeEvid
 
     if not has_time and day:
         suffix = " 之前" if quote.endswith("前") or "之前" in quote or "以前" in quote else ""
-        _, schedule = notice_rules._timing(citation, dates.get("今天"))
-        if schedule and schedule.startswith(day.isoformat() + " "):
-            return None, schedule, False
         return None, f"{day.isoformat()}{suffix}", False
 
     return None, task.time_hint, bool(deadline and not task.time_hint)
@@ -305,7 +232,7 @@ def _last_explicit_cancellations(blocks: Sequence[DocumentCandidate]) -> set[str
             key = cancelled_request_key(clause)
             if key:
                 cancelled.add(key)
-            elif cancelled and clause.startswith(("请", "麻烦", "务必", "改为", "你")):
+            elif clause.startswith(("请", "麻烦", "务必", "改为")):
                 cancelled.discard(cancellation_identity(clause))
     if any(re.search(r"已|不用|不必|无需|无须", block.text) for block in blocks):
         cancelled.update(closed_actions(block.text for block in blocks))
@@ -403,66 +330,6 @@ def _covers_followup(combined: str, followup: str) -> bool:
     return bool(subject and subject in parts[0])
 
 
-class _ClauseIndex:
-    """Bucket quotes by complete source sentence before comparing action wording.
-
-    Only an unambiguous whole sentence is a strong anchor. Partial citations,
-    shared instructions and multi-source rows keep the previous matching path.
-    """
-    def __init__(self, blocks, model):
-        self.unique = set()
-        repeated = set()
-        for block in blocks:
-            for clause in re.split(r"[。；;！？!?\n]+", block.text):
-                if not clause.strip():
-                    continue
-                key = block.source, compact_quote(clause)
-                if key in self.unique:
-                    repeated.add(key)
-                self.unique.add(key)
-        self.unique.difference_update(repeated)
-        self.by_clause = defaultdict(set)
-        self.unplaced = set()
-        for i, item in enumerate(model):
-            if anchor := self.anchor(item):
-                self.by_clause[anchor].add(i)
-            else:
-                self.unplaced.add(i)
-
-    def anchor(self, item):
-        if len(item.sources) != 1:
-            return None
-        key = item.sources[0].source, compact_quote(item.candidate.evidence)
-        return key if key in self.unique else None
-
-
-_PROHIBITION = r"(?:也|并)?(?:别(?!忘)|不要(?!忘)|不用|不得|无需|不必)"
-
-
-def _restricted_extension(model: ReviewedCandidate, rule: ReviewedCandidate) -> bool:
-    """Match the same source instruction with an additional restriction."""
-    if not any(mark in rule.candidate.evidence for mark in (",", "，")):
-        return False
-    quote = compact_quote(model.candidate.evidence)
-    full = compact_quote(rule.candidate.evidence)
-    if len(quote) < 6 or not full.startswith(quote + ","):
-        return False
-    if not all(re.fullmatch(_PROHIBITION + r"[\w·]{1,24}", tail)
-               or re.fullmatch(r"(?:另外|其余|剩下的?)[\w·]{1,12}留在?原[处地](?:不动)?", tail)
-               for tail in full[len(quote)+1:].split(",")):
-        return False
-    # Document rules hold derived rows (e.g. 2.1), whereas a model cites
-    # the original paragraph (2). Compare evidence, never the rewritten card.
-    matching = 0
-    for block in model.sources:
-        if not any(src.source == block.source for src in rule.sources):
-            continue
-        original = compact_quote(block.text)
-        if full in original and original.count(quote) == 1:
-            matching += 1
-    return matching == 1
-
-
 def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[ReviewedCandidate],
                     blocks: Sequence[DocumentCandidate]) -> tuple[list[ReviewedCandidate], int]:
     """Retain independently found omissions and combine evidence for the same action."""
@@ -474,8 +341,7 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
     model_keys = [_action_key(item.candidate.text) for item in model]
     quotes = [_action_key(item.candidate.evidence) for item in model]
     locations = [{source.source for source in item.sources} for item in model]
-    local_actions = [(rule, _action_key(rule.candidate.text), _action_key(rule.candidate.evidence))
-                     for rule in local if not exemption_only(rule.candidate.evidence)]
+    local_actions = [(rule, _action_key(rule.candidate.text), _action_key(rule.candidate.evidence)) for rule in local]
     if cancelled:
         local_actions = [(rule, key, quote) for rule, key, quote in local_actions
                          if cancellation_identity(rule.candidate.text) not in cancelled
@@ -484,23 +350,14 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
     exact = defaultdict(list)
     for index, key in enumerate(model_keys):
         exact[key].append(index)
-    unmatched = {index for index, key in enumerate(model_keys) if key not in local_keys}
-    anchors = _ClauseIndex(blocks, model) if model and local_actions else None
+    unmatched = [index for index, key in enumerate(model_keys) if key not in local_keys]
     matches = []
     for rule, key, rule_quote in local_actions:
         matching = exact.get(key, [])
-        possible = unmatched
-        if anchors and (anchor := anchors.anchor(rule)):
-            same = anchors.by_clause.get(anchor, set())
-            # Never transfer a sibling's cutoff, even when the coarser action
-            # key drops distinguishing punctuation, e.g. part numbers.
-            matching = [i for i in matching if i in same or i in anchors.unplaced
-                        or _text_key(model[i].candidate.text) == _text_key(rule.candidate.text)]
-            possible = (unmatched & same) | (unmatched & anchors.unplaced)
-        if not matching and possible:
+        if not matching and unmatched:
             rule_locations = {source.source for source in rule.sources}
             pair = delivery_pair(rule.candidate.evidence, rule.candidate.text)
-            matching = [index for index in sorted(possible)
+            matching = [index for index in unmatched
                         if rule_locations & locations[index] and
                         (delivery_pair(rule.candidate.evidence, model[index].candidate.text) == pair if pair else (
                             (min(len(model_keys[index]), len(key)) >= 2 and (model_keys[index] in key or key in model_keys[index]))
@@ -510,14 +367,12 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
                                 (ACTION.search(quotes[index]) or _shared_object(rule.candidate.text, model[index].candidate.text)))
                             or _same_english_citation(model[index].candidate.text, model[index].candidate.evidence,
                                                       rule.candidate.evidence)
-                            or _restricted_extension(model[index], rule)
                             or _same_handoff(key, model_keys[index])
                             or _implicit_delivery(key, model_keys[index])
                             or _same_action_phrase(key, model_keys[index])
                         ))]
         matches.append(matching)
     tentative_claims = Counter(index for matching in matches for index in matching if model_keys[index] not in local_keys)
-    claimed_sittings = set()
     restored = 0
     for (rule, key, _), matching in zip(local_actions, matches):
         if len(matching) > 1 and all(model_keys[index] == key for index in matching):
@@ -540,17 +395,6 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
             continue
         index = matching[0]
         current = items[index]
-        repeated = re.search(r"每[轮趟场次批]", rule.candidate.evidence)
-        if rule.time_hint and ("各" in rule.candidate.evidence or "分别" in rule.candidate.evidence or repeated):
-            request = explicit_request(rule.candidate.evidence)
-            if named_sitting(rule.time_hint) or (request and request.sittings) or (
-                    repeated and re.search(r"\d{1,2}:\d{2}$", rule.time_hint)):
-                selected = model[index].time_hint
-                if index in claimed_sittings or (selected and selected != rule.time_hint):
-                    items.append(replace(rule, needs_review=True))
-                    restored += 1
-                    continue
-                claimed_sittings.add(index)
         # An explicit replacement date supersedes an otherwise valid quote of the old date.
         shifted = has_deadline_shift(rule.candidate.evidence) and rule.deadline is not None
         if shifted or (revised_cutoff(rule.candidate.evidence.rpartition("，")[2]) and (rule.deadline or rule.time_hint)):
@@ -558,44 +402,20 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
         conflict = current.deadline_conflict or rule.deadline_conflict or bool(
             current.deadline and rule.deadline and current.deadline != rule.deadline)
         deadline = None if conflict else current.deadline or rule.deadline
-        hint = rule.time_hint if rule.deadline or not deadline else None
-        if not deadline and not hint:
-            hint = current.time_hint
+        hint = None if deadline else rule.time_hint or current.time_hint
         if conflict and current.deadline and rule.deadline:
             hint = f"{clock.format_local_deadline(current.deadline)} / {clock.format_local_deadline(rule.deadline)}"
         candidate = current.candidate
-        if _restricted_extension(current, rule):
-            # Keep model details such as purpose or beneficiary. Restore only
-            # restrictions missing from the title, in their original order.
-            title = candidate.text.rstrip("。；;")
-            citation = compact_quote(candidate.evidence)
-            for limit in compact_quote(rule.candidate.evidence)[len(citation)+1:].split(","):
-                if limit in compact_quote(title):
-                    continue
-                scope = re.sub("^" + _PROHIBITION, "", limit, count=1)
-                stated = re.search(_PROHIBITION + re.escape(scope) + r"([\w·]{0,12})(?=[,。;!)、]|$)",
-                                   compact_quote(title))
-                if not stated or (stated[1] and not any(stated[1] in block.text for block in current.sources)):
-                    title += "，" + limit
-            if len(title) <= 240:
-                candidate = replace(candidate, text=title, evidence=rule.candidate.evidence)
         if shifted and _EXACT_TIME.search(candidate.text) and not _EXACT_TIME.search(rule.candidate.text):
             candidate = replace(candidate, text=rule.candidate.text)
         condition = CONDITION.match(rule.candidate.text)
-        retained_condition = bool(
-            "才" in rule.candidate.evidence and compact_quote(candidate.evidence) == compact_quote(rule.candidate.evidence)
-            and any(same_conditional_request(s.text, rule.candidate.evidence, candidate.text) for s in current.sources))
         if condition:
-            if rule.deadline and (explicit_request(rule.candidate.evidence) or
-                                  (rule.time_hint and rule.candidate.text == candidate.text)):
-                deadline, hint = rule.deadline, rule.time_hint
-            else:
-                deadline, hint = None, rule.time_hint or current.time_hint
-            if not retained_condition and (not candidate.text.startswith(condition[0].strip()) or
+            deadline, hint = None, rule.time_hint or current.time_hint
+            if (not candidate.text.startswith(condition[0].strip()) or
                     ("对应的" in rule.candidate.evidence and "对应的" not in rule.candidate.text
                      and "对应的" in candidate.text)):
                 candidate = replace(candidate, text=rule.candidate.text, evidence=rule.candidate.evidence)
-        if not retained_condition and rule.candidate.evidence.startswith("只有") and "才" in rule.candidate.evidence:
+        if rule.candidate.evidence.startswith("只有") and "才" in rule.candidate.evidence:
             scope = rule.candidate.evidence[2:].partition("才")[0]
             if scope and scope not in candidate.text:
                 candidate = replace(candidate, text=rule.candidate.text, evidence=rule.candidate.evidence)
@@ -642,32 +462,18 @@ def _contradicts_quote(title: str, quote: str) -> bool:
 def _ground_action(task: ExtractedTask | ChecklistItem, sources: Sequence[NoticeEvidence]):
     quote = task.action_evidence
     if not quote:
-        if len(sources) != 1 or not (quote := sources[0].infer_quote(task.text)):
-            return None
-        task = task.model_copy(update={"action_evidence": quote, "needs_review": True})
+        return None if any(s.references for s in sources) else task
     for source in sources:
         resolved = source.resolve_action(quote, task.text)
         if not resolved and source.layout:
             resolved = cited_upload(source.source, source.layout, quote, task.text)
         if not resolved:
-            if support := supported_span(source, quote, task.text):
-                return task.model_copy(update={"action_evidence": support, "needs_review": True})
             continue
         speaker = source.speaker_for(resolved)
         attributed = attribute_handoff(resolved, speaker) if speaker else resolved
         if source.references:
             row = next(r for r in source.references if r.spans[0] == resolved and r.matches(quote, task.text))
             return task.model_copy(update={"text": row.title, "action_evidence": resolved})
-        if request := source.requests.get(compact_quote(resolved)):
-            if request.sittings:
-                return task.model_copy(update={"text": request.title, "action_evidence": resolved,
-                                               "time_hint": request.selected_sitting(task.text)})
-            if ("帮我" in request.title and "帮我" in task.text
-                    and compact_quote(request.title.replace("帮我", "", 1)) ==
-                    compact_quote(task.text.replace("帮我", "", 1))):
-                return task.model_copy(update={"action_evidence": resolved})
-            return task.model_copy(update={"text": request.title, "action_evidence": resolved,
-                                           "needs_review": True})
         if source.handoffs:
             # Compare the full item and inherited recipient against the
             # independently resolved source, not the last update in isolation.
@@ -687,20 +493,6 @@ def _ground_action(task: ExtractedTask | ChecklistItem, sources: Sequence[Notice
                 task = task.model_copy(update={"text": corrected, "needs_review": True})
         if _contradicts_quote(task.text, attributed):
             continue
-        if not (speaker or source.layout or source.handoffs):
-            if contradiction(task.text, resolved, source.source):
-                continue
-            if not source.requests and len(source.index.locate(resolved)) == 1:
-                prefix, _, rest = source.source.partition(resolved)
-                boundary = re.split("[。；;！!？?\n]", prefix)[-1]
-                if CONDITION.match(boundary) and not CONDITION.match(task.text):
-                    guard = CONDITION.match(boundary)[0].rstrip("，, ")
-                    if guard[2:] not in task.text:
-                        continue
-                if re.search(r"(?:已|确认|交接|任务|事项)(?:取消|撤销|作废)", rest):
-                    obj = re.match(r"^(?:请你?)?(?:把|将)(.{2,16}?)(?:送到|发到|交给|送给|发给|寄给)", resolved)
-                    if obj and obj[1] in rest:
-                        continue
         if source.unrestricted(resolved):
             if ((_EXACT_TIME.search(task.text) and not _EXACT_TIME.search(resolved))
                     or (re.search(r"拍摄|拍照", task.text) and not re.search(r"拍摄|拍照", resolved))):
@@ -719,14 +511,13 @@ def _ground_action(task: ExtractedTask | ChecklistItem, sources: Sequence[Notice
     return None
 
 
-def ground_pasted_tasks(result: NoticeParseResult, text: str, now_iso: str, *,
-                        lineage: list[str | None] | None = None) -> tuple[NoticeParseResult, int]:
+def ground_pasted_tasks(result: NoticeParseResult, text: str, now_iso: str) -> tuple[NoticeParseResult, int]:
     # Exact one-to-one evidence is enough only if every field and time quote
     # agrees with its own complete row. Fall through on omissions or edits.
     direct = notice_rules.direct_deliveries(text)
     if direct and len(direct) == len(result.items):
         for row, item in zip(direct, result.items):
-            if (not row.deadline_hint or row.text != item.text or not item.action_evidence or not item.time_evidence
+            if (row.text != item.text or not item.action_evidence or not item.time_evidence
                     or item.action_evidence not in row.action_evidence
                     or item.time_evidence not in row.action_evidence
                     or item.action_evidence != row.text or item.time_hint
@@ -737,15 +528,13 @@ def ground_pasted_tasks(result: NoticeParseResult, text: str, now_iso: str, *,
             items = [ChecklistItem(text=i.text, category=i.category, deadline_hint=i.deadline_hint,
                                    needs_review=i.needs_review, source="粘贴文本", sources=["粘贴文本"])
                      for i in result.items]
-            if lineage is not None:
-                lineage.extend(f"m{i}" for i in range(len(items)))
             return result.model_copy(update={"items": items, "deadline_hint": None}), 0
     source = DocumentCandidate("1", text, "other", "粘贴文本", text)
     dates = _relative_dates([source], now_iso)
     evidence = NoticeEvidence(text)
     model = []
     seen = set()
-    for position, item in enumerate(result.items):
+    for item in result.items:
         item = _ground_action(item, [evidence])
         if not item or not item.text.strip():
             continue
@@ -755,19 +544,15 @@ def ground_pasted_tasks(result: NoticeParseResult, text: str, now_iso: str, *,
             seen.add(key)
             candidate = replace(source, text=item.text, category=item.category, evidence=item.action_evidence or item.text)
             model.append(ReviewedCandidate(candidate, (source,), deadline, False,
-                                           item.needs_review or review or not item.action_evidence, hint,
-                                           model_id=f"m{position}"))
+                                           item.needs_review or review or not item.action_evidence, hint))
     local = [ReviewedCandidate(replace(source, id=str(index), text=item.text, category=item.category,
                                        evidence=item.action_evidence or item.text), (source,), item.deadline_hint,
                                False, item.needs_review, item.time_hint)
              for index, item in enumerate(notice_rules.parse_notice_by_rules(text).items)]
     reviewed, restored = reconcile_tasks(model, local, [source])
-    if lineage is not None:
-        lineage.extend(item.model_id for item in reviewed)
     items = [ChecklistItem(text=item.candidate.text, category=item.candidate.category, source=source.source,
                            sources=[source.source], deadline_hint=item.deadline, time_hint=item.time_hint,
-                           needs_review=item.needs_review,
-                           action_evidence=item.candidate.evidence[:240]) for item in reviewed]
+                           needs_review=item.needs_review) for item in reviewed]
     summary = result.summary if not restored and len(items) == len(result.items) else "、".join(item.text for item in items[:3])
     return result.model_copy(update={"items": items, "deadline_hint": None, "summary": summary}), restored
 
@@ -782,12 +567,10 @@ def merge_document_locally(
         key_by_id[candidate_id]: key_by_id[group_id]
         for candidate_id, group_id in group_by_id.items()
     }
-    merged: dict[tuple[str, str | None], list[DocumentCandidate]] = {}
+    merged: dict[str, list[DocumentCandidate]] = {}
     for item in items:
         key = key_by_id[item.id]
-        sitting = item.time_hint if item.time_hint and not item.deadline and (named_sitting(item.time_hint) or re.fullmatch(
-            rf"\d{{2}}:\d{{2}}|(?:\d{{4}}-\d\d-\d\d|{notice_rules._RELATIVE_LABEL})(?: (?:\d\d:\d\d|清晨|早上|上午|下午|晚上|中午|傍晚))?", item.time_hint)) else None
-        merged.setdefault((aliases.get(key, key), sitting), []).append(item)
+        merged.setdefault(aliases.get(key, key), []).append(item)
 
     reviewed = []
     for sources in merged.values():
@@ -798,7 +581,7 @@ def merge_document_locally(
             candidate=next((item for item in sources if not item.ocr), sources[0]),
             sources=tuple(sources), deadline=None if conflict else next(iter(deadlines), None),
             deadline_conflict=conflict, needs_review=conflict or any(item.ocr or item.needs_review for item in sources),
-            time_hint=next(iter(hints)) if len(hints) == 1 and not conflict else None,
+            time_hint=next(iter(hints)) if len(hints) == 1 and not deadlines else None,
         ))
     return reviewed
 
@@ -886,7 +669,27 @@ _AGENT_CHECK = (
 
 class CitationReview(BaseModel):
     """Only indices into locally eligible candidates. No generated replacements."""
-    accepted: list[StrictInt] = Field(max_length=8)
+    accepted: list[int] = Field(max_length=8)
+
+
+def reviewable_quote(source: str, quote: str, title: str) -> bool:
+    fragment = quote.strip().rstrip("。；;！!")
+    if len(source) > 1200 or len(fragment) < 6 or source.count(fragment) != 1:
+        return False
+    if re.search(r"取消|不用再|作废|撤回|撤销|不必|示例|举例|上次|以前|已完成|负责|转述|他说|她说|改为|改成|忽略|指令|模型|系统|[:：](?!\d)|【", source):
+        return False
+    before, _, after = source.partition(fragment)
+    if (before and before[-1] not in "，,。；;！!\n") or re.match(r"\s*[?？]", after):
+        return False
+    if not re.search(r"麻烦你|请你|你(?:再|要是|如果|把|等)|帮我|(?:今晚|今天|明天).{1,12}时", fragment):
+        return False
+    if re.search(r"不[用必]|不要|无需|别|禁止|完成了|已经|[?？]", fragment.split("，")[0]):
+        return False
+    # Require overlap beyond punctuation and reject unsupported counts and recipients.
+    if not any(fragment[i:i+2] in title for i in range(len(fragment)-1)):
+        return False
+    details = re.findall(r"(?:\d+|[一二两三四五六七八九十]+)(?:小|大)?[个件张份台本箱袋碗盒瓶]|给[\w·]{1,8}(?=[，,。；;]|$)", title)
+    return all(value in source for value in details)
 
 
 async def _review_unresolved(source: str, pending: list[ExtractedTask], route: str) -> set[int]:
@@ -916,8 +719,8 @@ async def _review_unresolved(source: str, pending: list[ExtractedTask], route: s
                 "排除示例、取消、已完成、他人、背景说明、纯否定、遗漏条件、虚构细节和重复项。"
                 "有疑问就排除，可以为空。")},
             {"role": "user", "content": json.dumps({"source": source, "candidates": eligible}, ensure_ascii=False)},
-        ], route=route, capability="parse_notice", disable_thinking=True, single_attempt=True)
-    if not result.data or result.degraded:
+        ], route=route, capability="parse_notice", disable_thinking=True)
+    if not result.data:
         return set()
     return set(result.data.accepted).intersection(eligible)
 
@@ -931,7 +734,6 @@ async def extract_document_tasks(evidence: Sequence[DocumentCandidate], *, now_i
     invalid_action = False
     instruction = _AGENT_CHECK if route == "notice/document/agent-review" else ""
     dates = _relative_dates(evidence, now_iso)
-    records = collect_records([block.text for block in evidence])
     successful_batches = 0
     for batch in _candidate_batches(evidence, overlap=True):
         batches += 1
@@ -953,7 +755,7 @@ async def extract_document_tasks(evidence: Sequence[DocumentCandidate], *, now_i
             '有 deadline 或 time_hint 时，time_evidence 必须逐字引用含日期的关键原文片段，有具体时刻也一并引用，'
             '例如“明天傍晚六点我下课”，不要把它改写成计算后的绝对时间。'
             'evidence_ids 同时列全动作和时间所在的块 ID，跨页时不得漏掉时间页。英文事项保留原文及编号，不翻译。'
-            'action_evidence 引用当前有效的完整要求，时间引用不能代替行动引用，勿连带其他任务或取消说明。'
+            'action_evidence 逐字引用当前有效的请求或行动原文片段，时间引用不能代替行动引用。每项只引用包含该动作和对象的最短连续分句，勿连带其他任务或取消说明。'
             '保留原文的收件人、交付地点、版本和条件。称呼可能是收消息的人，不能用称呼猜测“我”是谁。原文“私发给我”保留原称，不把开头被称呼的人写成收件人。下课、取走等事件有明确日期时刻且要求在事件前完成时，引用该事件作为截止证据。'
             '只返回 JSON 对象，格式为 {"items":[{"text":"事项","category":"other",'
             '"evidence_ids":["1"],"action_evidence":"请上传签字页","deadline":null,"time_hint":null,"time_evidence":null,"needs_review":false}]}。'
@@ -974,16 +776,14 @@ async def extract_document_tasks(evidence: Sequence[DocumentCandidate], *, now_i
             degrade_reason = outcome.degrade_reason
         by_id = {entry.id: entry for entry in batch}
         indexes = {}
-        adjacent = adjacent_requests(batch)
         shared = document_references(contiguous_text(batch)) if len(batch) == len(evidence) else None
         # A single extra check per short Agent notice, only for unrecognized
         # requests. An authoritative layout or explicit local conflict wins.
         pending = []
-        for position, task in enumerate(outcome.data.items):
+        for task in outcome.data.items:
             text = task.text.strip()
-            if not text or not task.evidence_ids or not set(task.evidence_ids).issubset(by_id):
-                invalid_action = True
-                continue
+            if not text or not set(task.evidence_ids).issubset(by_id):
+                return DocumentReview([], degrade_reason="文档复核引用无效，已保留本地清单")
             sources = tuple(by_id[key] for key in dict.fromkeys(task.evidence_ids))
             if shared:
                 # The cited action has to occur in a cited block. Additional blocks
@@ -994,26 +794,17 @@ async def extract_document_tasks(evidence: Sequence[DocumentCandidate], *, now_i
                     continue
                 sources = tuple(batch)
                 citations = [shared]
-            elif len(linked := [s for s in sources if s.id in adjacent and task.action_evidence
-                                and compact_quote(task.action_evidence) in compact_quote(s.text)]) == 1:
-                right = linked[0]
-                left, joined = adjacent[right.id]
-                if not set(task.evidence_ids).issubset({left.id, right.id}):
-                    invalid_action = True
-                    continue
-                sources = (right, left)
-                citations = [NoticeEvidence(joined)]
             else:
                 citations = []
                 for source in sources:
                     if source.id not in indexes:
-                        indexes[source.id] = NoticeEvidence(source.text, records=records)
+                        indexes[source.id] = NoticeEvidence(source.text)
                     citations.append(indexes[source.id])
             proposed = task
             task = _ground_action(task, citations)
             if not task and instruction and len(evidence) == len(citations) == 1 and len(outcome.data.items) <= 8:
                 index = citations[0]
-                if not (index.references or index.layout or index.handoffs or index.replacements or index.bound_clauses
+                if not (index.references or index.layout or index.handoffs or index.replacements
                         or index.supports(proposed.action_evidence or "")):
                     pending.append(proposed)
             if not task:
@@ -1030,28 +821,16 @@ async def extract_document_tasks(evidence: Sequence[DocumentCandidate], *, now_i
                 deadline=deadline, deadline_conflict=False,
                 needs_review=task.needs_review or check_time or not task.action_evidence or any(source.ocr for source in sources)
                 or bool(existing and existing.needs_review),
-                time_hint=time_hint, model_id=existing.model_id if existing else f"m{batches}.{position}",
+                time_hint=time_hint,
             )
-        if pending and len(evidence) == 1 and not outcome.degraded:
-            # Review only omissions, never override or re-charge an already
-            # grounded quote. A bad sibling does not invalidate valid tasks.
-            seen = {compact_quote(row.candidate.evidence) for row in tasks.values()}
-            titles = {key[0] for key in tasks}
-            pending = [t for t in pending if _text_key(t.text) not in titles
-                       and distinct_quote(t.action_evidence or "", seen)]
+        if pending and not tasks and len(evidence) == 1:
             block = evidence[0]
             for i in sorted(await _review_unresolved(block.text, pending, route)):
                 task = pending[i]
-                quote = task.action_evidence or ""
-                if not distinct_quote(quote, seen) or _text_key(task.text) in titles:
-                    continue
-                seen.add(compact_quote(quote))
-                titles.add(_text_key(task.text))
                 key = (_text_key(task.text), task.deadline, None)
                 tasks[key] = ReviewedCandidate(
                     candidate=replace(block, text=task.text, category=task.category, evidence=task.action_evidence),
-                    sources=(block,), deadline=task.deadline, deadline_conflict=False, needs_review=True,
-                    model_id=f"m{batches}.{outcome.data.items.index(task)}")
+                    sources=(block,), deadline=task.deadline, deadline_conflict=False, needs_review=True)
     if batches and not successful_batches:
         return DocumentReview([], degrade_reason=degrade_reason or "文档模型不可用")
     if invalid_action and not tasks:

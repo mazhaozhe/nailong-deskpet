@@ -297,7 +297,6 @@ class LlmGateway:
     async def invoke(self, *, schema: Type[BaseModel],
                      messages: Sequence[dict], route: str, capability: str,
                      prefer_manual: bool = False,
-                     single_attempt: bool = False,
                      disable_thinking: bool = False,
                      session_id: Optional[str] = None) -> Outcome:
         """结构化调用 + Pydantic 校验重试（≤2）+ 降级链 + 成本闸 + 配额。
@@ -335,7 +334,7 @@ class LlmGateway:
         last_reason = ""
         bypass_cache = False
         length_failure = False
-        for _attempt in range(1 if single_attempt else MAX_ATTEMPTS):
+        for _attempt in range(MAX_ATTEMPTS):
             if _attempt and daily is not None and cost.today_cost_yuan() >= daily:
                 return Outcome(None, True, "今日成本已达每日上限，停止重试")
             try:
@@ -394,12 +393,8 @@ class LlmGateway:
             if parsed is not None and perr is None:
                 return Outcome(parsed, False, "", model_id=want)
             failure = f"模型输出校验失败（{type(perr).__name__ if perr else 'schema不符'}）"
-            if single_attempt:
-                return Outcome(None, True, failure)
             last_reason = f"模型输出达到上限，重试后{failure}" if length_failure else f"{failure}，已重试"
             bypass_cache = True
-        if single_attempt:
-            return Outcome(None, True, last_reason)
         # 校验重试用尽 / 通信失败 → 降级链第二级：ollama-local 离线兜底
         fallback_outcome = await self._try_local_fallback(
             schema, messages, route, capability, session_id)

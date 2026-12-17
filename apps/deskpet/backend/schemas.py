@@ -95,25 +95,8 @@ class NoticeParseRequest(BaseModel):
         description="长通知复杂拆解手动开关；默认 False 走 flash，绝不默认开贵模型")
 
 
-class NoticeTimeFact(BaseModel):
-    role: Literal["schedule", "deadline", "activity", "trigger"]
-    value: str
-    precision: Literal["day", "period", "clock", "event"]
-    anchor_kind: Literal["published", "received", "source"]
-
-
-class NoticeItemMeta(BaseModel):
-    item_id: str
-    action_text: str
-    origin: Literal["rules", "model"]
-    time_facts: list[NoticeTimeFact] = Field(default_factory=list)
-    time_parts: list[NoticeTimeFact] = Field(default_factory=list)
-    review_codes: list[str] = Field(default_factory=list)
-
-
 class NoticeParseResponse(BaseModel):
     data: NoticeParseResult
-    item_meta: list[NoticeItemMeta] = Field(default_factory=list)
     extraction_stats: dict[str, int] = Field(default_factory=dict)
     degraded: bool = Field(
         False, description="是否降级（模型不可用/校验失败→规则兜底）")

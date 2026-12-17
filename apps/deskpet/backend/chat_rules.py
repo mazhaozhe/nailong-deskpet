@@ -5,11 +5,8 @@ from __future__ import annotations
 import re
 
 from apps.deskpet.backend.chat_context import RELATION, recall, revised_history
-from apps.deskpet.backend.chat_details import detail_reply
-from apps.deskpet.backend.chat_episode import episode_reply
 from apps.deskpet.backend.chat_memory import MemoryFacts, memory_summary
 from apps.deskpet.backend.models import ChatReply
-from apps.deskpet.backend.chat_story import forecast_request, story_reply
 
 _NOISE_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 # 限定称呼和语气词，不能让「好累」「早八好困」被「好」「早」截走。
@@ -164,10 +161,6 @@ def _conversation(text, history):
     if re.search(r"刚.*(?:说了什么|说了啥|说什么)", compact) and previous:
         return ChatReply(reply=f"你刚说『{previous[:80]}』。")
     history, previous_pair = revised_history(list(history))
-    if detail := detail_reply(text, history):
-        return ChatReply(reply=detail)
-    if episode := episode_reply(text, history):
-        return ChatReply(reply=episode)
     if ironic := _IRONY.search(text):
         return ChatReply(reply=f"{ironic['event']}，这一下真够让人懊恼的。", mood="concerned")
     if re.search(r"听出|什么意思|什么语气|是不是反话", compact):
@@ -208,12 +201,10 @@ def _conversation(text, history):
         return ChatReply(reply="这话听着有点无奈，偏偏又赶上了。我在听呢。", mood="concerned")
     if _LISTEN.search(compact):
         return feeling_reply(compact)
-    if forecast_request(text):
+    if re.search(r"天气|下雨|下雪", compact):
         _, destination, _ = _plan(history)
         plan = f"你说要去{destination}，" if destination else ""
         return ChatReply(reply=plan + "我这边没有实时天气，出门前再看一眼预报吧。")
-    if story := story_reply(text, history):
-        return ChatReply(reply=story)
     if not (re.search(r"去|哪天|哪一天|我叫|叫我|名字|称呼|地点改|改成|改到|要后天|不是明天", compact)
             or _CANCEL_PLAN.search(compact) or _PENDING_PLACE.search(compact)):
         return None

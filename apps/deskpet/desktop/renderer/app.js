@@ -57,25 +57,9 @@
     };
   }
 
-  const roleLabel = (role) => ({ trigger: '时机', activity: '活动', deadline: '截止' })[role] || '安排';
-  const describeHint = (hint, label, parts) => {
-    if (!hint) return '';
-    const sections = hint.split('；');
-    return sections.map((value, i) => {
-      if (value.startsWith('截止')) return value;
-      const fallback = sections.length > 1 && value.endsWith(' 之前') ? '截止' : label;
-      const name = parts?.[i]?.value === value ? roleLabel(parts[i].role) : fallback;
-      return name + ' · ' + value;
-    }).join('　');
-  };
-
   const todoTiming = (todo) => {
-    if (todo.deadline) return [
-      `截止 · ${new Date(todo.deadline).toLocaleString('zh-CN')}`,
-      todo.time_hint && `安排 · ${todo.time_hint}`
-    ].filter(Boolean).join('　');
-    if (/^(等|收到|待定|截止另行通知)/.test(todo.time_hint || '')) return `时机 · ${todo.time_hint}`;
-    if (todo.time_hint) return describeHint(todo.time_hint, '时间安排');
+    if (todo.deadline) return `截止 · ${new Date(todo.deadline).toLocaleString('zh-CN')}`;
+    if (todo.time_hint) return `时间安排 · ${todo.time_hint}`;
     if (todo.source === 'notice' && todo.gap === todo.title) {
       // 旧版把提取到的日期写在标题里。仅展示已有文字，不把它当作提醒的截止值。
       const date = [...todo.title.matchAll(/\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])/g)].at(-1);
@@ -353,7 +337,7 @@
       this.bindNoticeFiles();
       $('#confirmChecklist').addEventListener('click', () => this.confirmChecklist());
       $('#addChecklistItem').addEventListener('click', () => {
-        this.checklist.push({ item_id: crypto.randomUUID(), text: '', category: 'other' });
+        this.checklist.push({ text: '', category: 'other' });
         this.renderChecklist({ editLast: true });
         this.feedback('insert');
       });
@@ -1116,7 +1100,7 @@
         const legacyNotice = todo.source === 'notice' && todo.gap === todo.title;
         title.textContent = legacyNotice ? noticeActionTitle(todo.title, timing !== '无截止时间') : todo.title;
         const detail = document.createElement('small');
-        detail.textContent = [timing, !legacyNotice && todo.gap && `还差 ${todo.gap}`]
+        detail.textContent = [timing, todo.deadline && todo.time_hint, !legacyNotice && todo.gap && `还差 ${todo.gap}`]
           .filter(Boolean).join(' · ');
         body.append(title, detail);
         row.append(checkbox, body, this.todoActions(row, todo));
@@ -1413,7 +1397,11 @@
         const bytes = file ? await file.arrayBuffer() : new TextEncoder().encode(text.replace(/\s+/g, ' '));
         const hash = await crypto.subtle.digest('SHA-256', bytes);
         this.noticeDigest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
-        this.loadChecklist(result);
+        this.checklist = result.data.items || [];
+        const retained = result.extraction_stats?.model_retained;
+        this.checklist.forEach((item, i) => {
+          item.origin = i < retained ? '模型提取' : result.mode === 'rules' ? '本地规则' : '规则补充';
+        });
         this.checklistReady = true;
         this.renderChecklist();
         this.renderTodoStrip(this.checklist.map((item) => item.text));
@@ -1447,25 +1435,6 @@
       this.renderChecklist();
     }
 
-    loadChecklist(result) {
-      const retained = result.extraction_stats?.model_retained;
-      this.checklist = (result.data.items || []).map((item, i) => {
-        const meta = result.item_meta?.[i];
-        const model = meta ? meta.origin === 'model' : i < retained;
-        const timing = meta?.time_facts?.find(fact => fact.value === item.time_hint)
-          || meta?.time_facts?.find(fact => fact.role !== 'deadline' || !item.deadline_hint);
-        return {
-          ...item, item_id: meta?.item_id || crypto.randomUUID(),
-          text: meta?.action_text || item.text,
-          origin: model ? '模型提取' : result.mode === 'rules' ? '本地规则'
-            : meta || retained != null ? '规则补充' : '',
-          timeLabel: roleLabel(timing?.role), timeParts: meta?.time_parts,
-          anchor: timing?.anchor_kind === 'received' ? (this.noticeFile ? '按导入日' : '按粘贴日') : '',
-          unresolved: meta?.review_codes?.includes('time_unresolved')
-        };
-      });
-    }
-
     renderChecklist({ editLast = false } = {}) {
       const container = $('#checklist');
       const cards = document.createDocumentFragment();
@@ -1496,9 +1465,8 @@
           timing.textContent = [
             item.origin,
             deadline && `截止 · ${deadline.replace('T', ' ')}`,
-            item.time_hint && describeHint(item.time_hint, item.timeLabel || '安排', item.timeParts)
-              + (item.anchor ? '（' + item.anchor + '）' : ''),
-            item.needs_review || item.unresolved ? '请核对原文' : ''
+            item.time_hint && `时间备注 · ${item.time_hint}`,
+            item.needs_review ? '请核对原文' : ''
           ].filter(Boolean).join(' · ');
           timing.hidden = !timing.textContent;
         };
@@ -1513,19 +1481,15 @@
           edit.append(editor.fields);
           editor.fields.addEventListener('input', () => {
             const { text, deadline, timeHint } = editor.read();
-            if ((item.time_hint ?? null) !== timeHint) {
-              Object.assign(item, { anchor: '', timeLabel: '安排', timeParts: null, unresolved: false });
-            }
             Object.assign(item, { text, deadline_hint: deadline, time_hint: timeHint });
             refresh();
-            this.renderTodoStrip(this.checklist.map((entry) => entry.text));
             this.updateChecklistControls();
           });
           return editor.title;
         };
         remove.addEventListener('click', () => {
           const neighbor = card.nextElementSibling || card.previousElementSibling;
-          this.checklist = this.checklist.filter((entry) => item.item_id ? entry.item_id !== item.item_id : entry !== item);
+          this.checklist = this.checklist.filter((entry) => entry !== item);
           card.remove();
           this.renderTodoStrip(this.checklist.map((entry) => entry.text));
           this.updateChecklistControls();
@@ -1583,7 +1547,7 @@
       try {
         let result = await this.api.post('/notice/confirm', this.checklistConfirmation);
         if (result?.duplicates?.length) {
-          const titles = result.duplicates.map(t => t.title + ' ' + todoTiming(t)).join('\n');
+          const titles = result.duplicates.map(t => t.title + ' ' + (t.deadline || t.time_hint || '无截止')).join('\n');
           const create = window.confirm('已有相同待办或截止变更，原项不会被覆盖：\n' + titles + '\n仍要另建全部待办吗？');
           if (!create && !window.confirm('跳过上述待办，仅加入其余新项吗？取消可返回编辑。')) {
             this.checklistConfirmation = null;

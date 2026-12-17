@@ -130,54 +130,7 @@ def _qualified_request(line: str, entity: str) -> Binding | None:
     return Binding(f"{condition}，{core}{note}", spans, pattern)
 
 
-
-# The owner of a misplaced item and the addressee of the request are distinct.
-_FORGOTTEN = re.compile(
-    r"我(?:[\w·]{1,10}时)?忘(?:了)?带([\w·]{2,12})了?[，,](?:就)?在(我?[\w·]{2,18})[。；;\n]"
-    r"(?P<request>你(?:来|到|去)([\w·]{2,12})的时候给我(捎上|带上|拿来|带来))"
-    r"(?:[，,]([\w·]{2,12})不用带)?[。！!]?")
-_ASSIGNMENT = re.compile(
-    r"(?P<when>(?:明天|今天|后天|(?:本|这|下)?周[一二三四五六日天])[\w·]{1,8}前)(?:我们|咱们|咱俩|大家)分头[\w·]{1,6}[。；;\n]"
-    r"我负责[^，,。；;\n]{2,36}[，,。；;\n](?P<body>你负责把[\w·]{3,30}(?:[，,](?:然后|再|另外|还要|并)?把[\w·]{3,30})+)"
-    r"(?:[。；;\n](?:这)?两(?:样|件|项)都(?:得|要|必须)在(?P<shared>[\w·]{1,8}前)(?:弄好|完成|做好))?[。！!]?")
-
-
-def _contextual(text: str) -> list[Binding]:
-    if _UNSAFE_CONTEXT.search(text) or re.search(r"改由|不必|无需|没带|已经|别人|转述|别再|不要|不用(?!带)", text):
-        return []
-    if "忘" in text and (found := _FORGOTTEN.fullmatch(text)):
-        obj, place, request, dest, verb, excluded = found.groups()
-        obj = obj.removesuffix("了")
-        if not obj or (excluded and (obj in excluded or excluded in obj)) or re.search(r"和|以及|或", obj):
-            return []
-        title = f"去{dest}时，把{place}的{obj}{verb[0]}给我"
-        item = rf"(?:{place}的)?{obj}"
-        pattern = (rf"(?:你)?(?:去|来|到){dest}(?:的时候|时),?(?:把{item}{verb[0]}给我|"
-                   rf"给我{verb}{item}|把{item}给我{verb})")
-        lead = text[:found.end("request")]
-        return [Binding(title, (request, lead, text.rstrip("。！!")), pattern)]
-    if "你负责" in text and (assigned := _ASSIGNMENT.fullmatch(text)):
-        trigger = assigned["when"]
-        time_form = re.escape(trigger)
-        if shared := assigned["shared"]:
-            day = re.match(r"明天|今天|后天|(?:本|这|下)?周[一二三四五六日天]", trigger)
-            if day and {trigger[day.end():], shared} == {"上课前", "开课前"}:
-                time_form = re.escape(day[0]) + r"(?:上课|开课)前"
-        pieces = re.split("[，,]", assigned["body"])
-        if len(pieces) != 2 or re.search(r"不|别|转告|改为", assigned["body"]):
-            return []
-        rows = []
-        for piece in pieces:
-            action = piece[piece.index("把"):]
-            form = rf"(?:{time_form},?)?(?:你负责)?{action}"
-            rows.append(Binding(trigger + action, (piece, action), form))
-        return rows
-    return []
-
-
 def everyday_requests(text: str) -> list[Binding]:
-    if ("忘" in text or "你负责" in text) and (context := _contextual(text)):
-        return context
     if reminder := _event_reminder(text):
         event, action, body = reminder.groups()
         forms = [event + action]

@@ -8,9 +8,11 @@ from __future__ import annotations
 from datetime import timedelta
 import re
 
+from .notice_offsets import adjustment
+
+
 from .notice_bindings import Binding, _NUMBER, _UNSAFE_CONTEXT, _WORD, _key
 from .notice_errands import everyday_requests
-from .notice_offsets import adjustment
 
 _STAMP = (r"\d{4}年\d{1,2}月\d{1,2}日(?:早上|上午|中午|下午|晚上)?"
           r"(?:\d{1,2}[:：]\d{2}|[零一二两三四五六七八九十\d]{1,3}点(?:半|\d{1,2}分)?)")

@@ -22,7 +22,7 @@ from typing import Optional, Sequence
 
 from apps.deskpet.backend.prompts.conversation import CONVERSATION, turn_guidance
 
-PROMPT_VERSION = "v22"
+PROMPT_VERSION = "v15"
 
 # 与 models.ChatReply 的字段一一对应（前端只读 reply / mood，thought 不展示）
 REPLY_MAX_CHARS = 120
@@ -77,7 +77,7 @@ _OUTPUT_CONTRACT = (
 # 它只进模型上下文、不进界面，也不落库。
 _TURN_FORMAT_HINT = (
     "[格式提醒] 只回一个 JSON 对象，字段 reply / mood / thought / memory_hint；"
-    "请调用指定的结构化工具，禁止直接回复散文。"
+    "不要额外文字。"
 )
 
 
