@@ -40,6 +40,7 @@ from apps.deskpet.backend.notice_actions import (
     NoticeEvidence,
     resolve_recipient,
     revised_cutoff,
+    same_conditional_request,
 )
 
 
@@ -439,7 +440,7 @@ _PROHIBITION = r"(?:也|并)?(?:别(?!忘)|不要(?!忘)|不用|不得|无需|�
 
 
 def _restricted_extension(model: ReviewedCandidate, rule: ReviewedCandidate) -> bool:
-    """The cited instruction is complete. Only prohibitions follow in the rule span."""
+    """Match the same source instruction with an additional restriction."""
     if not any(mark in rule.candidate.evidence for mark in (",", "，")):
         return False
     quote = compact_quote(model.candidate.evidence)
@@ -447,9 +448,19 @@ def _restricted_extension(model: ReviewedCandidate, rule: ReviewedCandidate) -> 
     if len(quote) < 6 or not full.startswith(quote + ","):
         return False
     if not all(re.fullmatch(_PROHIBITION + r"[\w·]{1,24}", tail)
+               or re.fullmatch(r"(?:另外|其余|剩下的?)[\w·]{1,12}留在?原[处地](?:不动)?", tail)
                for tail in full[len(quote)+1:].split(",")):
         return False
-    return any(block in rule.sources and compact_quote(block.text).count(quote) == 1 for block in model.sources)
+    # Document rules hold derived rows (e.g. 2.1), whereas a model cites
+    # the original paragraph (2). Compare evidence, never the rewritten card.
+    matching = 0
+    for block in model.sources:
+        if not any(src.source == block.source for src in rule.sources):
+            continue
+        original = compact_quote(block.text)
+        if full in original and original.count(quote) == 1:
+            matching += 1
+    return matching == 1
 
 
 def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[ReviewedCandidate],
@@ -559,6 +570,8 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
             title = candidate.text.rstrip("。；;")
             citation = compact_quote(candidate.evidence)
             for limit in compact_quote(rule.candidate.evidence)[len(citation)+1:].split(","):
+                if limit in compact_quote(title):
+                    continue
                 scope = re.sub("^" + _PROHIBITION, "", limit, count=1)
                 stated = re.search(_PROHIBITION + re.escape(scope) + r"([\w·]{0,12})(?=[,。;!)、]|$)",
                                    compact_quote(title))
@@ -569,17 +582,20 @@ def reconcile_tasks(model: Sequence[ReviewedCandidate], local: Sequence[Reviewed
         if shifted and _EXACT_TIME.search(candidate.text) and not _EXACT_TIME.search(rule.candidate.text):
             candidate = replace(candidate, text=rule.candidate.text)
         condition = CONDITION.match(rule.candidate.text)
+        retained_condition = bool(
+            "才" in rule.candidate.evidence and compact_quote(candidate.evidence) == compact_quote(rule.candidate.evidence)
+            and any(same_conditional_request(s.text, rule.candidate.evidence, candidate.text) for s in current.sources))
         if condition:
             if rule.deadline and (explicit_request(rule.candidate.evidence) or
                                   (rule.time_hint and rule.candidate.text == candidate.text)):
                 deadline, hint = rule.deadline, rule.time_hint
             else:
                 deadline, hint = None, rule.time_hint or current.time_hint
-            if (not candidate.text.startswith(condition[0].strip()) or
+            if not retained_condition and (not candidate.text.startswith(condition[0].strip()) or
                     ("对应的" in rule.candidate.evidence and "对应的" not in rule.candidate.text
                      and "对应的" in candidate.text)):
                 candidate = replace(candidate, text=rule.candidate.text, evidence=rule.candidate.evidence)
-        if rule.candidate.evidence.startswith("只有") and "才" in rule.candidate.evidence:
+        if not retained_condition and rule.candidate.evidence.startswith("只有") and "才" in rule.candidate.evidence:
             scope = rule.candidate.evidence[2:].partition("才")[0]
             if scope and scope not in candidate.text:
                 candidate = replace(candidate, text=rule.candidate.text, evidence=rule.candidate.evidence)

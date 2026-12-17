@@ -74,3 +74,57 @@ def test_disallowed_or_not_addressed_to_the_reader(lead):
 ])
 def test_background_motion_is_not_an_instruction(text):
     assert not parse_notice_by_rules(text).items
+
+
+@pytest.mark.parametrize("tail", ["另外两箱留在原处", "别通知仓库，也不用联系经理"])
+def test_document_join_uses_block_identity_rather_than_title_equality(tail):
+    from dataclasses import replace
+    from apps.deskpet.backend.notice_document_agent import DocumentCandidate, DocumentReview, ReviewedCandidate
+    from apps.deskpet.backend.notice_document_service import _complete_items
+
+    action = "你只帮我把条纹箱搬到北门"
+    text = action + "，" + tail + "。"
+    block = DocumentCandidate("1", text, "other", "第1页", text)
+    entry = replace(block, text="明早路过的时候，把条纹箱搬到北门", evidence=action)
+    item = ReviewedCandidate(entry, (block,), None, False, True, time_hint="明早路过的时候", model_id="m1")
+    result, added, ids, _ = _complete_items([block], {}, None, DocumentReview([item], used_agent=True))
+    assert ids == ["m1"] and added == 0
+    assert result.items[0].time_hint == "明早路过的时候"
+    assert tail in result.items[0].text
+
+
+def test_identical_prefix_in_another_block_does_not_merge():
+    from dataclasses import replace
+    from apps.deskpet.backend.notice_document_agent import DocumentCandidate, ReviewedCandidate, reconcile_tasks
+
+    primary = "你把无字纸袋放到取件台"
+    source = DocumentCandidate("1", primary, "other", "第1页", primary)
+    second = replace(source, id="2", text=primary + "，别通知仓库", evidence=primary + "，别通知仓库")
+    one = ReviewedCandidate(replace(source, text="送无字纸袋到取件台"), (source,), None, False, True)
+    two = ReviewedCandidate(replace(second, id="2.1", text="把无字纸袋放到取件台，别通知仓库"), (second,), None, False, True)
+    rows, added = reconcile_tasks([one], [two], [source, second])
+    assert len(rows) == 2 and added == 1
+
+
+def test_confirmed_role_in_premise_survives_the_rule_join():
+    quote = "你才把水表照片交给他核对，别交合同"
+    body = "如果他发来新读数，" + quote
+    source = "计量员负责读表。" + body + "。"
+    title = "如果计量员发来新读数，就把水表照片交给他核对，别交合同"
+    ids = []
+    result, added = ground_pasted_tasks(NoticeParseResult(items=[candidate(quote, title)]),
+                                        source, "2028-03-01T08:00:00+08:00", lineage=ids)
+    assert ids == ["m0"] and not added
+    assert result.items[0].text == title
+    assert not ground(source, quote, title.replace("计量员", "管理员"))
+    assert not ground(source, quote, title.replace("新读数", "旧读数"))
+    assert not ground("计量员和门卫负责读表。" + body, quote, title)
+    assert not ground(source, quote, title.replace("别交合同", "交合同"))
+
+
+def test_perfective_particle_in_adjacent_restriction_is_optional():
+    quote = "你去礼堂南侧贴新的竖版海报"
+    text = "明天上午，" + quote + "。已经贴好的红榜留在原处。"
+    title = "去礼堂南侧贴新的竖版海报，已贴好的红榜留在原处"
+    assert ground(text, quote, title)
+    assert not ground(text, quote, title.replace("红榜", "蓝榜"))

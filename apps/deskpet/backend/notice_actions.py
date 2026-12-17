@@ -684,6 +684,28 @@ _DISPOSAL = re.compile(
 _NON_ORDER = re.compile(r"取消|撤回|不用|无需|不必|不要|不再|没让|别再|作废|不需要|吗|是否|示例|举例|反例|模板|已(?:经|由)|转述|以前|上次|如果你|习惯|说的|说过")
 
 
+def same_conditional_request(source: str, clause: str, title: str) -> bool:
+    """Allow a named antecedent only for an immediate, single-party assignment."""
+    original, proposed = _PRECONDITION.match(clause), _PRECONDITION.match(title)
+    if not original or not proposed or not re.match(r"^(?:你)?才", clause.partition("，")[2] or clause.partition(",")[2]):
+        return False
+    body = compact_quote(clause[original.end():])
+    if (not body or body != compact_quote(title[proposed.end():]) or _NON_ORDER.search(body.split(",")[0])
+            or not (_new_request(clause) or _plain_title(clause))):
+        return False
+    if original[1] == proposed[1]:
+        return True
+    premise = re.fullmatch(r"(如果|若|只有|要是)(?:他|她)([^，,]+)", original[1])
+    if not premise or source.count(clause) != 1:
+        return False
+    prefix = source.partition(clause)[0].rstrip("。；; \n")
+    previous = re.split(r"[。；;！？!?\n]", prefix)[-1]
+    actor = re.fullmatch(r"([\w·]{2,12})负责[\w·]{2,22}", previous)
+    if not actor or re.search(r"和|及|与|或|不|没|由|曾|已|取消|示例|原来", previous):
+        return False
+    return proposed[1] == premise[1] + actor[1] + premise[2]
+
+
 def _new_request(clause: str) -> ActionClause | None:
     """Fill a lexical gap only at the point where a new request may begin.
 
@@ -1210,11 +1232,9 @@ class NoticeEvidence:
         if re.match(r"^(?:你)?才", quote):
             matches = []
             for _, clause, _ in self.clauses:
-                if not clause.startswith("只有") or not compact_quote(clause).endswith(compact_quote(quote)):
+                if not compact_quote(clause).endswith(compact_quote(quote)):
                     continue
-                source, target = _PRECONDITION.match(clause), _PRECONDITION.match(title)
-                if (source and target and source[1] == target[1] and _new_request(clause)
-                        and compact_quote(clause[source.end():]) == compact_quote(title[target.end():])):
+                if same_conditional_request(self.source, clause, title):
                     matches.append(clause)
             return matches[0] if len(matches) == 1 else None
         if request := self.requests.get(compact_quote(quote)):

@@ -120,6 +120,9 @@ def supported_span(index, quote: str, title: str) -> str | None:
     for piece in re.split(r"[,;。()、]", proposed):
         if not piece or piece in proof:
             continue
+        if (piece.startswith("已") and piece.endswith(("留在原处", "留在原地"))
+                and source[end:].lstrip("。；; \n").startswith("已经" + piece[1:])):
+            continue
         statement = _content(_WHEN.sub("", piece))
         if not statement or statement in proof or statement == core:
             continue
