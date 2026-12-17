@@ -683,7 +683,8 @@ async function runDragWindowTest() {
         window.testReplyCount = () => Object.keys(replies).length;
         window.readTestResults = async () => {
           const reply = replies['/api/chat'].data.reply;
-          const items = replies['/api/notice/parse'].data.items;
+          const notice = replies['/api/notice/parse'];
+          const items = notice.data.items;
           const cards = [...get('checklist').querySelectorAll('.check-card')];
           return {
             source: replies['/api/chat'].source,
@@ -691,8 +692,11 @@ async function runDragWindowTest() {
             sourceMatches: get('chatLog').lastElementChild.querySelector('small')?.textContent === '本地回复',
             typing: !!document.querySelector('.chat-typing'),
             titles: cards.map(card => card.querySelector('p').textContent),
-            cardsMatch: cards.length === items.length && items.every((item, i) =>
-              cards[i].querySelector('p').textContent === item.text),
+            cardsMatch: cards.length === items.length && notice.item_meta.length === items.length &&
+              notice.item_meta.every((meta, i) => cards[i].querySelector('p').textContent === meta.action_text),
+            timing: cards.map(card => [...card.querySelectorAll('small.check-source')]
+              .map(line => line.textContent).join(' ')),
+            original: items[0].text,
             deadline: items[0].deadline_hint,
             confirmEnabled: !get('confirmChecklist').disabled,
             todoDelta: await count() - before
@@ -728,8 +732,10 @@ async function runDragWindowTest() {
     assert.equal(results.typing, false);
     assert.equal(results.cardsMatch, true);
     assert.equal(results.titles.length, 2);
-    assert.match(results.titles[0], /实验报告/);
-    assert.match(results.titles[1], /座位号/);
+    assert.deepEqual(results.titles, ['请上传实验报告', '请回复座位号']);
+    assert.match(results.original, /实验报告，截止 2027-01-08 20:00/);
+    assert.ok(results.timing[0].includes('截止 · 2027-01-08 20:00'));
+    assert.doesNotMatch(results.timing[1], /截止|20:00/);
     assert.equal(results.deadline, '2027-01-08T20:00:00+08:00');
     assert.equal(results.confirmEnabled, true);
     assert.equal(results.todoDelta, 0);

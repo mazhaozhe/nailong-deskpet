@@ -315,6 +315,55 @@ test('拖放和选择文件共用验证流程，忙碌时保留原文件和进�
   assert.equal(app.noticeFile, null);
 });
 
+test('软截止保留来源，分段日期各自标注，不开启提醒', () => {
+  const { DeskpetApp } = documentRenderer();
+  const app = Object.create(DeskpetApp.prototype);
+  app.loadChecklist({ data: { items: [{ text: '交稿', time_hint: '2028-02-29 14:00 之前' }] },
+    item_meta: [{ time_facts: [{ role: 'deadline', anchor_kind: 'received' }] }] });
+  assert.equal(app.checklist[0].timeLabel, '截止');
+  assert.equal(app.checklist[0].anchor, '按粘贴日');
+  assert.ok(!app.checklist[0].deadline_hint);
+});
+
+test('按卡片保存来源、安排和已编辑事项，删除相邻项后不串位', async () => {
+  const control = { disabled: false };
+  const { DeskpetApp } = documentRenderer(undefined, { querySelector: () => control });
+  const app = Object.create(DeskpetApp.prototype);
+  app.loadChecklist({
+    data: { items: [
+      { text: '原第一项' },
+      { text: '明早请把展板放到西厅', time_hint: '2027-01-01 早上', category: 'other' }
+    ] },
+    extraction_stats: { model_retained: 1 },
+    item_meta: [
+      { item_id: 'r0', action_text: '整理资料', origin: 'rules' },
+      { item_id: 'm3', action_text: '把展板放到西厅', origin: 'model',
+        time_facts: [{ role: 'schedule', anchor_kind: 'received' }] }
+    ]
+  });
+  const removed = app.checklist.shift();
+  assert.equal(removed.origin, '规则补充');
+  const item = app.checklist[0];
+  assert.equal(item.item_id, 'm3');
+  assert.equal(item.origin, '模型提取');
+  assert.equal(item.text, '把展板放到西厅');
+  item.text = '把展板放到东厅';
+  let payload;
+  Object.assign(app, { api: { async post(_, body) { payload = body; throw Error('offline'); } },
+    setNoticeBusy() {}, toast() {} });
+  await app.confirmChecklist();
+  assert.equal(payload.items[0].text, '把展板放到东厅');
+  assert.equal(payload.items[0].time_hint, '2027-01-01 早上');
+  assert.equal(payload.items[0].deadline_hint, null);
+});
+
+test('待办同时展示执行安排和独立截止', () => {
+  const { todoTiming } = documentRenderer();
+  const both = todoTiming({ deadline: '2027-01-04T12:00:00+08:00', time_hint: '2027-01-02 早上' });
+  assert.match(both, /截止 · /);
+  assert.match(both, /安排 · 2027-01-02 早上/);
+});
+
 test('待办时间区分明确截止、日期安排和旧版标题中的日期', () => {
   const { todoTiming } = documentRenderer();
   assert.match(todoTiming({ deadline: '2026-12-11T16:00:00+08:00' }), /^截止 · /);

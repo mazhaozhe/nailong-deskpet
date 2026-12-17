@@ -1,6 +1,8 @@
 """Offline multi-turn memory: keep the part that was not retracted."""
 import pytest
 
+from apps.deskpet.backend.prompts.conversation import turn_guidance
+
 from apps.deskpet.backend.chat_memory import MemoryFacts
 from apps.deskpet.backend.chat_rules import fallback_reply
 
@@ -73,7 +75,6 @@ def test_first_step_is_not_a_whole_routine():
 
 
 def test_style_guidance_can_never_elevate_user_content_or_change_tool_requests():
-    from apps.deskpet.backend.prompts.conversation import turn_guidance
     from apps.deskpet.backend.prompts.free_chat import build_messages
     assert not turn_guidance("帮我查一下明天的天气，我喜欢晴天。")
     assert not turn_guidance("请打开我喜欢的网站。")
@@ -102,7 +103,6 @@ def test_recall_uses_corrected_names_only():
 
 
 def test_strict_recall_is_not_a_request_to_use_tools():
-    from apps.deskpet.backend.prompts.conversation import turn_guidance
     assert "标点" in turn_guidance("你还记得那句话吗？只回那四个字。")
     assert "回忆" in turn_guidance("帮我捋一下，谁是小花，谁是小雨？")
     assert not turn_guidance("帮我搜索谁是作者？")
@@ -129,3 +129,136 @@ def test_recall_exact_utterance_does_not_invent_a_quote():
     assert ask(start,"我当时说成了哪两个字？就回那两个字。") == "晚安"
     assert "晚安" not in ask("他把早安说成了晚安。", "我当时说成了哪两个字？")
     assert "晚安" not in ask(start, "只是举例，别当真。", "我当时说成了哪两个字？")
+
+
+def test_scene_is_not_forecast_query():
+    answer = ask("今天下雪，我在车站等了十分钟。")
+    assert "天气" not in answer and "十分钟" in answer
+    assert "天气" in ask("明天会下雪吗？")
+    assert "天气" in ask("查下周末的天气")
+    assert "天气" in ask("杭州天气")
+
+
+def test_story_and_title_guidance_do_not_guess_ending():
+    hint = turn_guidance("我原以为我会先到操场。")
+    assert hint and "操场" not in hint
+    title = turn_guidance("帮我给刚刚说的事起个标题，六字以内。")
+    assert "标题" in title and "解释" in title
+    assert not turn_guidance("打开标题为昨天的文件。")
+    assert "标题" not in turn_guidance("刚才那个标题是什么？只说原话。")
+
+
+def test_short_title_from_actual_observation_only():
+    scene = "路上看到两只小狗轮流在草坪上打滚。"
+    assert "小狗" in ask(scene)
+    title = ask(scene, "给刚才的事取个小标题，不超过6个字。")
+    assert "小狗" in title and "打滚" in title and len(title) <= 6
+    assert "小狗" not in ask(scene, "刚才只是举例，别当真。", "起个标题，最多六个字。")
+
+
+@pytest.mark.parametrize("person,skill", [("哥哥", "换轮胎"), ("同事", "调音"), ("爷爷", "用导航")])
+def test_role_reversal_is_not_a_prediction(person,skill):
+    earlier = f"我以为今天会是我教{person}画画。"
+    actual = f"结果他先教会了我怎么{skill}，我们都笑了。"
+    assert "换个说法" not in ask(earlier)
+    assert "笑" in ask(earlier, actual) or skill in ask(earlier,actual)
+    q = "到底谁教了谁，教的什么？"
+    answer = ask(earlier, actual, q)
+    assert person in answer and skill in answer and "画画" not in answer
+    assert "画画" not in ask(earlier, q)
+    assert skill not in ask(earlier, actual, "刚才是个例子，别当真。", q)
+    assert skill not in ask(earlier, f"他并没有教会我{skill}。", q)
+
+
+def test_multiple_possible_speakers_are_not_guessed():
+    assert "姐姐" not in ask("姐姐和妹妹一起来了。", "后来她教会我弹琴。", "到底谁教了我？")
+
+
+@pytest.mark.parametrize("person,verb,left,right", [
+    ("阿檬", "做", "碗", "杯子"), ("小羽", "画", "山路", "池塘"), ("同桌", "选", "青色", "橙色"),
+])
+def test_two_participants_local_swap_and_exact_recall(person, verb, left, right):
+    start = f"{person}和我一起上课，她{verb}了{left}，我{verb}了{right}。"
+    fix = f"说反了，{verb}{left}的是我。先听我说就好。"
+    question = f"我{verb}的是什么？只答名字。"
+    assert ask(start, question) == right
+    assert ask(start, fix, question) == left
+    assert ask(start, fix, f"{person}{verb}的是什么？只说名称。") == right
+    assert left not in ask(start, "刚才只是举例，别当真。", question)
+    assert right not in ask(start, "说反了，" + verb + "别的东西的是我。", question)
+    assert "换个说法" not in ask(start)
+    assert "第一次" not in ask(start)
+
+
+def test_do_not_swap_a_third_person_or_treat_hypothesis_as_fact():
+    q = "我画的是什么？只答名字。"
+    assert "月亮" not in ask("要是我画了月亮，他画了太阳。", q)
+    assert "星星" not in ask("小红、小蓝和我一起画画，她画了星星，我画了月亮。", "说反了。", q)
+    assert "星星" not in ask("小青画了星星，我画了月亮。", "小青那句撤回。", q)
+
+
+def test_reported_results_are_counted_only_when_explicit():
+    history = ("跟邻居下棋，他让我先走。", "头一局我输了，第二局才总算扳回来。")
+    q = "两局合起来我赢了几局？用一个阿拉伯数字回答。"
+    assert ask(*history, q) == "1"
+    assert ask("第一轮我赢了，第二轮我输了，第三轮我赢了。", "我赢了几轮？只回数字。") == "2"
+    assert ask("我以为头一局能赢，第二局还没开始。", q) != "1"
+    assert ask("第一局他赢了，第二局他输了。", q) != "1"
+
+
+def test_terse_recall_and_local_correction_have_specific_guidance():
+    assert "标点" in turn_guidance("我选的是什么？只答物品名。")
+    assert "数字" in turn_guidance("两轮一共赢了几轮？只回数字。")
+    assert "更正" in turn_guidance("说反了，画画的是我。先听我说就好。")
+
+
+def test_hypothetical_example_does_not_pass_the_turn():
+    hint = turn_guidance("比如我说海风，你可以接风筝。")
+    assert "示例" in hint and "海风" not in hint
+    assert "标点" in turn_guidance("现在我说春天。只回一个两字词，不带标点。")
+    assert not turn_guidance("帮我搜索风筝的图片。")
+
+
+def test_explicit_unchanged_schedule_is_not_an_unknown_change():
+    hint = turn_guidance("我自己的讲座有变动吗，什么时候开始？")
+    assert "没变" in hint and "讲座" not in hint
+
+
+def test_personal_experience_and_distinct_actors_are_preserved():
+    first = "我跟妹妹去公园，她第一次尝了榴莲。"
+    second = "我没吃那个，倒是排了半小时队才买到一杯椰汁。"
+    answer = ask(first, second, "我俩谁尝了什么，谁买了什么？")
+    assert all(w in answer for w in ("妹妹", "榴莲", "你", "椰汁"))
+    assert "榴莲" not in ask(first, "刚才是个例子，别当真。", second, "谁尝了什么？")
+    assert "妹妹" not in ask(first, "我没吃那个。", "我买了什么？")
+
+
+@pytest.mark.parametrize("item,other,verb", [("风声", "钟声", "录"), ("云朵", "房子", "画"), ("花篮", "草帽", "编")])
+def test_update_one_contribution_without_moving_the_other(item, other, verb):
+    first = f"我和小白一起做作品，{item}是我{verb}的，{other}是她{verb}的。先别教我。"
+    update = f"{other}那句我收回，是我俩一起{verb}的。{item}没说错。"
+    question = "哪一个是我自己做的？只回名字。"
+    assert item in ask(first) and "应该" not in ask(first)
+    assert other in ask(first, update) and "一起" in ask(first, update)
+    assert ask(first, update, question) == item
+    assert ask(first, update.replace(other, item), question) != item
+    for change in ("换个话题。", "刚才是个例子。", f"{item}那句也是我编的。"):
+        assert ask(first, update, change, question) != item
+    assert ask(question) != item
+
+
+@pytest.mark.parametrize("subject,detail", [("围巾", "影子"), ("雨伞", "倒影")])
+def test_short_title_for_an_unexpected_reveal(subject, detail):
+    first = "路边一直有动静，我还以为有人跟着我。别猜，先听我说。"
+    second = f"回头一看，是我的{subject}飘在后面，{detail}比我还高。还挺逗的，别分析原理。"
+    assert "？" not in ask(first)
+    assert detail in ask(first, second)
+    assert ask(first, second, "给小故事起个俏皮标题，只要四个汉字，不带标点。") == subject + detail
+    assert ask(first, second, "换个话题。", "给我起个标题。") != subject + detail
+
+
+def test_no_guessing_takes_precedence_over_story_prompts():
+    hint = turn_guidance("今天我还以为错过了，先听我说，别猜也别问。")
+    assert "不追问" in hint and "后来呢" not in hint
+    assert "更正" in turn_guidance("那部分我收回，是我俩一起做的。")
+    assert "标题" in turn_guidance("给这件事起个有趣的标题。")

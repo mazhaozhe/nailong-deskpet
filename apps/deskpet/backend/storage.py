@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from apps.deskpet.backend import clock, intimacy
+from apps.deskpet.backend.notice_sittings import named_sitting
 from apps.deskpet.backend.paths import get_data_dir
 from apps.deskpet.backend.models import (
     GrowthState, TodoItem, TodoStatus,
@@ -205,6 +206,32 @@ def _notice_title(text):
                   r"\2\1", title)
 
 
+_SITTING = re.compile(
+    r"(?:(?P<day>\d{4}-\d\d-\d\d)(?: |$))?"
+    r"(?:(?P<clock>(?:[01]\d|2[0-3]):[0-5]\d)|(?P<period>凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|晚间))?"
+)
+
+
+def _distinct_sittings(first, second):
+    """Only comparable schedules can bypass confirmation of a potential duplicate."""
+    if not first or not second or first == second:
+        return False
+    if (one := named_sitting(first)) and (two := named_sitting(second)):
+        return (one["day"].isascii() and two["day"].isascii()
+                and one["event"] == two["event"]
+                and (one["day"] != two["day"] or one["session"] != two["session"]))
+    a, b = _SITTING.fullmatch(first), _SITTING.fullmatch(second)
+    if not a or not b or bool(a["day"]) != bool(b["day"]):
+        return False
+    if a["day"] != b["day"]:
+        return True
+    if a["clock"] and b["clock"]:
+        return a["clock"] != b["clock"]
+    if a["period"] and b["period"]:
+        return a["period"].replace("晚间", "晚上") != b["period"].replace("晚间", "晚上")
+    return False
+
+
 def confirm_notice(conn, user_id, *, items, confirmation_id, notice_digest=None, duplicate_policy="ask"):
     """Serialize the decision and write. Old clients without a digest retain independent submissions."""
     if not items and confirmation_id is None:
@@ -232,11 +259,19 @@ def confirm_notice(conn, user_id, *, items, confirmation_id, notice_digest=None,
             active = {}
             for row in rows:
                 active.setdefault(_notice_title(row["title"]), []).append(_row_to_todo(row))
-            conflicts = [todo for title in dict.fromkeys(_notice_title(i[0]) for i in items)
-                         for todo in active.get(title, ())]
+
+            conflicts = {}
+            fresh = []
+            for item in items:
+                existing = [todo for todo in active.get(_notice_title(item[0]), ())
+                            if not _distinct_sittings(item[2], todo.time_hint)]
+                if existing:
+                    conflicts.update((todo.id, todo) for todo in existing)
+                else:
+                    fresh.append(item)
             if conflicts and duplicate_policy == "ask":
-                return [], conflicts
-            items = [item for item in items if _notice_title(item[0]) not in active]
+                return [], list(conflicts.values())
+            items = fresh
         confirmation_id = key[1]
         conn.execute("INSERT INTO notice_confirmations(user_id, confirmation_id) VALUES (?,?)", key)
         conn.execute("INSERT INTO notice_requests VALUES (?,?,?,?)", (*key, notice_digest, fingerprint))
