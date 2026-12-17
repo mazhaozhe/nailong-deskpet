@@ -1,6 +1,8 @@
-# 奶龙桌宠 · Desktop Pet
+# 奶龙桌宠 v2.0.0 · Desktop Pet
 
 奶龙桌宠是 Windows 桌面应用，可把通知拆成待办，提醒截止时间，并导出 Word 清单。
+
+**[下载 v2.0.0 Windows x64 安装包](https://github.com/mazhaozhe/nailong-deskpet/releases/download/v2.0.0/Nailong-Deskpet-Setup-2.0.0-x64.exe)** · [更新内容与文件校验](docs/release-notes-v2.0.0.md) · [历史版本](docs/RELEASE.md#历史版本)
 
 ---
 
@@ -19,7 +21,11 @@
 
 ## 二、快速开始（Windows / PowerShell）
 
-想直接使用，可下载 [Windows x64 安装包 v1.2.0](docs/RELEASE.md#已发布的-windows-安装包)。体验最新拆解、聊天和互动功能，请运行 main 分支源码。
+### 安装使用
+
+从 [v2.0.0 发布页](https://github.com/mazhaozhe/nailong-deskpet/releases/tag/v2.0.0) 下载 `Nailong-Deskpet-Setup-2.0.0-x64.exe`，双击运行。升级前请先从系统托盘退出旧版。安装包内置 Python 和本地 OCR 模型，可直接离线使用。安装包未签名，建议先[核对 SHA-256](docs/release-notes-v2.0.0.md#安装包校验)。
+
+### 从源码运行
 
 安装 Python 和 Node.js（含 npm）后，在仓库根目录打开 PowerShell，首次运行以下命令。
 
